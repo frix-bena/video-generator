@@ -3,7 +3,7 @@ import { AspectRatio, Resolution } from '../types/cinegen';
 export interface VideoModelInfo {
   id: string;
   name: string;
-  provider: 'replicate' | 'minimax' | 'fal' | 'simulation';
+  provider: 'nvidia' | 'replicate' | 'minimax' | 'fal' | 'simulation';
   description: string;
   badge: string;
   isAvailable: boolean;
@@ -13,6 +13,8 @@ export interface VideoModelInfo {
 
 export interface VideoModelsResponse {
   success: boolean;
+  hasNvidiaKey?: boolean;
+  nvidiaBaseUrl?: string;
   hasReplicateToken: boolean;
   hasMiniMaxKey?: boolean;
   hasFalKey: boolean;
@@ -27,6 +29,7 @@ export interface VideoGenerationRequest {
   duration?: number;
   resolution?: Resolution;
   waitForCompletion?: boolean;
+  enhancePrompt?: boolean;
 }
 
 export interface VideoTaskResponse {
@@ -42,6 +45,8 @@ export interface VideoTaskResponse {
   thumbnailUrl?: string;
   estimatedTimeSec?: number;
   prompt?: string;
+  enhancedPrompt?: string;
+  code?: string;
   error?: string;
   elapsedSec?: number;
   completedAt?: number;
@@ -64,11 +69,22 @@ export class VideoApiService {
       console.warn('[VideoApiService] getModels failed, returning offline defaults:', err);
       return {
         success: true,
+        hasNvidiaKey: false,
         hasReplicateToken: false,
         hasMiniMaxKey: false,
         hasFalKey: false,
         defaultModel: 'minimax/video-01',
         models: [
+          {
+            id: 'nvidia/stable-video-diffusion',
+            name: 'NVIDIA NIM (FLUX.1 + Stable Video Diffusion)',
+            provider: 'nvidia',
+            description: 'FLUX.1-dev 1024×576 keyframe animated via Stable Video Diffusion with optional Nemotron enhancement',
+            badge: 'NVIDIA NIM',
+            isAvailable: false,
+            maxDuration: 4,
+            supportedAspectRatios: ['16:9'],
+          },
           {
             id: 'minimax/video-01',
             name: 'MiniMax Video-01',
@@ -112,6 +128,29 @@ export class VideoApiService {
         ]
       };
     }
+  }
+
+  /**
+   * Enhances a short prompt using NVIDIA Nemotron via /api/enhance-prompt
+   */
+  static async enhancePrompt(prompt: string): Promise<{ enhancedPrompt: string; model: string }> {
+    const res = await fetch(`${API_BASE}/enhance-prompt`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ prompt }),
+    });
+
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || `Prompt enhancement failed with status ${res.status}`);
+    }
+
+    return {
+      enhancedPrompt: data.enhancedPrompt,
+      model: data.model,
+    };
   }
 
   /**

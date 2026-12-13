@@ -4,12 +4,21 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { VideoStreamService } from './videoStreamService.ts';
 import { VideoTranscoder } from './videoTranscoder.ts';
+import {
+  NVIDIA_NEMOTRON_MODEL,
+  NVIDIA_VIDEO_MODEL_ID,
+  NvidiaNimError,
+  enhancePromptWithNemotron,
+  generateVideoWithNvidiaNim,
+  getNvidiaConfig,
+  isNvidiaConfigured,
+} from './nvidiaNimService.ts';
 
 dotenv.config();
 
 export interface VideoGenerationTask {
   id: string;
-  provider: 'replicate' | 'minimax' | 'fal' | 'simulation';
+  provider: 'nvidia' | 'replicate' | 'minimax' | 'fal' | 'simulation';
   remoteId?: string;
   model: string;
   prompt: string;
@@ -29,6 +38,7 @@ export interface VideoGenerationTask {
 
 // In-memory storage for active and completed video tasks
 const tasksStore = new Map<string, VideoGenerationTask>();
+const nvidiaTaskControllers = new Map<string, AbortController>();
 
 // Curated high-definition photorealistic sample clips for simulation fallback
 const TOPIC_VIDEO_MAP: Array<{ keywords: string[]; videoUrl: string; thumbnailUrl: string }> = [
@@ -89,11 +99,28 @@ export const createApiRouter = (): Router => {
 
   // GET /api/models - Returns status of API keys and supported video diffusion models
   router.get('/models', (_req: Request, res: Response) => {
+    const { apiKey: nvidiaKey, baseUrl: nvidiaBaseUrl } = getNvidiaConfig();
+    const hasNvidiaKey = isNvidiaConfigured();
     const replicateToken = process.env.REPLICATE_API_TOKEN?.trim() || '';
     const minimaxKey = process.env.MINIMAX_API_KEY?.trim() || '';
     const falKey = process.env.FAL_KEY?.trim() || '';
 
+    const onlyNvidiaConfigured = hasNvidiaKey && !replicateToken && !minimaxKey && !falKey;
+    const defaultModel =
+      process.env.DEFAULT_VIDEO_MODEL?.trim() ||
+      (onlyNvidiaConfigured ? NVIDIA_VIDEO_MODEL_ID : 'minimax/video-01');
+
     const models = [
+      {
+        id: NVIDIA_VIDEO_MODEL_ID,
+        name: 'NVIDIA NIM (FLUX.1 + Stable Video Diffusion)',
+        provider: 'nvidia',
+        description: 'Two-stage NVIDIA GenAI pipeline: FLUX.1-dev 1024×576 keyframe animated via Stable Video Diffusion with optional Nemotron prompt enhancement',
+        badge: 'NVIDIA NIM',
+        isAvailable: hasNvidiaKey,
+        maxDuration: 4,
+        supportedAspectRatios: ['16:9'],
+      },
       {
         id: 'minimax/video-01',
         name: 'MiniMax Video-01',
@@ -168,12 +195,50 @@ export const createApiRouter = (): Router => {
 
     res.json({
       success: true,
+      hasNvidiaKey,
+      nvidiaBaseUrl: nvidiaKey ? nvidiaBaseUrl : undefined,
       hasReplicateToken: Boolean(replicateToken && replicateToken.length > 5),
       hasMiniMaxKey: Boolean(minimaxKey && minimaxKey.length > 5),
       hasFalKey: Boolean(falKey && falKey.length > 5),
-      defaultModel: process.env.DEFAULT_VIDEO_MODEL || 'minimax/video-01',
+      defaultModel,
       models,
     });
+  });
+
+  // POST /api/enhance-prompt - Enhances a user prompt using NVIDIA Nemotron
+  router.post('/enhance-prompt', async (req: Request, res: Response) => {
+    try {
+      const { prompt } = req.body || {};
+      if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
+        return res.status(400).json({
+          success: false,
+          error: 'Prompt string is required for prompt enhancement.',
+        });
+      }
+
+      const cleanPrompt = prompt.trim();
+      const enhancedPrompt = await enhancePromptWithNemotron(cleanPrompt);
+
+      return res.json({
+        success: true,
+        prompt: cleanPrompt,
+        enhancedPrompt,
+        model: NVIDIA_NEMOTRON_MODEL,
+      });
+    } catch (err: unknown) {
+      if (err instanceof NvidiaNimError) {
+        return res.status(err.statusCode).json({
+          success: false,
+          error: err.message,
+          code: err.code,
+        });
+      }
+      const message = err instanceof Error ? err.message : 'Failed to enhance prompt';
+      return res.status(500).json({
+        success: false,
+        error: message,
+      });
+    }
   });
 
   // POST /api/generate-video - Initiates video generation and waits or polls for completion
@@ -185,6 +250,7 @@ export const createApiRouter = (): Router => {
         aspectRatio = '16:9', 
         duration = 6,
         waitForCompletion = true, // By default wait for rendering to return direct .mp4 URL
+        enhancePrompt = false,
       } = req.body;
 
       if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
@@ -194,17 +260,39 @@ export const createApiRouter = (): Router => {
         });
       }
 
+      const nvidiaKey = getNvidiaConfig().apiKey;
       const replicateToken = process.env.REPLICATE_API_TOKEN?.trim() || '';
       const minimaxKey = process.env.MINIMAX_API_KEY?.trim() || '';
       const falKey = process.env.FAL_KEY?.trim() || '';
       const taskId = `task_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
       const cleanPrompt = prompt.trim();
 
-      // Determine video provider
-      let provider: 'replicate' | 'minimax' | 'fal' | 'simulation' = 'simulation';
-      let selectedModel = requestedModel || process.env.DEFAULT_VIDEO_MODEL || 'minimax/video-01';
+      const onlyNvidiaConfigured = Boolean(nvidiaKey) && !replicateToken && !minimaxKey && !falKey;
+      const defaultModel =
+        process.env.DEFAULT_VIDEO_MODEL?.trim() ||
+        (onlyNvidiaConfigured ? NVIDIA_VIDEO_MODEL_ID : 'minimax/video-01');
 
-      if (replicateToken) {
+      // Determine video provider
+      let provider: 'nvidia' | 'replicate' | 'minimax' | 'fal' | 'simulation' = 'simulation';
+      let selectedModel =
+        typeof requestedModel === 'string' && requestedModel.trim()
+          ? requestedModel.trim()
+          : defaultModel;
+
+      if (selectedModel === 'simulation/cinegen-diffusion') {
+        provider = 'simulation';
+      } else if (
+        selectedModel.startsWith('nvidia/') ||
+        (!requestedModel && defaultModel.startsWith('nvidia/')) ||
+        onlyNvidiaConfigured
+      ) {
+        provider = 'nvidia';
+        if (!selectedModel.startsWith('nvidia/')) {
+          selectedModel = NVIDIA_VIDEO_MODEL_ID;
+        }
+      } else if (selectedModel.startsWith('fal-ai/') && falKey) {
+        provider = 'fal';
+      } else if (replicateToken) {
         provider = 'replicate';
       } else if (minimaxKey) {
         provider = 'minimax';
@@ -214,11 +302,171 @@ export const createApiRouter = (): Router => {
         if (!selectedModel.startsWith('fal-ai/')) {
           selectedModel = 'fal-ai/minimax-video';
         }
+      } else if (nvidiaKey) {
+        provider = 'nvidia';
+        selectedModel = NVIDIA_VIDEO_MODEL_ID;
       } else {
         provider = 'simulation';
       }
 
       console.log(`[Video Diffusion API] Starting task ${taskId} with provider: ${provider}, model: ${selectedModel}`);
+
+      // ==========================================
+      // 0. NVIDIA NIM PIPELINE (Nemotron + FLUX.1-dev + Stable Video Diffusion)
+      // ==========================================
+      if (provider === 'nvidia') {
+        if (!nvidiaKey) {
+          return res.status(401).json({
+            success: false,
+            provider: 'nvidia',
+            model: selectedModel,
+            code: 'MISSING_API_KEY',
+            error:
+              'NVIDIA_API_KEY is not configured. Sign in at https://build.nvidia.com to generate an nvapi- key and set NVIDIA_API_KEY in your .env file.',
+          });
+        }
+
+        const useNemotronEnhancer = Boolean(enhancePrompt);
+        const task: VideoGenerationTask = {
+          id: taskId,
+          provider: 'nvidia',
+          model: selectedModel,
+          prompt: cleanPrompt,
+          aspectRatio,
+          durationSec: Number(duration) || 4,
+          status: 'processing',
+          progress: 10,
+          message: useNemotronEnhancer
+            ? 'Enhancing cinematic prompt with NVIDIA Nemotron...'
+            : 'Generating 1024×576 keyframe with NVIDIA FLUX.1-dev...',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+        tasksStore.set(taskId, task);
+
+        const controller = new AbortController();
+        nvidiaTaskControllers.set(taskId, controller);
+
+        const runNvidiaPipeline = async () => {
+          return await generateVideoWithNvidiaNim({
+            prompt: cleanPrompt,
+            enhancePrompt: useNemotronEnhancer,
+            width: 1024,
+            height: 576,
+            steps: 25,
+            signal: controller.signal,
+            onProgress: (update) => {
+              task.progress = update.progress;
+              task.message = update.message;
+              if (update.enhancedPrompt) {
+                task.enhancedPrompt = update.enhancedPrompt;
+              }
+              task.updatedAt = Date.now();
+              tasksStore.set(taskId, task);
+            },
+          });
+        };
+
+        if (waitForCompletion) {
+          try {
+            const result = await runNvidiaPipeline();
+
+            task.status = 'completed';
+            task.progress = 100;
+            task.message = 'NVIDIA NIM video rendering complete!';
+            task.videoUrl = result.videoUrl;
+            task.thumbnailUrl = result.thumbnailUrl;
+            task.enhancedPrompt = result.enhancedPrompt;
+            task.completedAt = Date.now();
+            task.updatedAt = Date.now();
+            tasksStore.set(taskId, task);
+
+            return res.json({
+              success: true,
+              taskId,
+              provider: 'nvidia',
+              model: selectedModel,
+              status: 'completed',
+              progress: 100,
+              message: task.message,
+              videoUrl: task.videoUrl,
+              thumbnailUrl: task.thumbnailUrl,
+              prompt: cleanPrompt,
+              enhancedPrompt: task.enhancedPrompt,
+              duration: task.durationSec,
+            });
+          } catch (nvidiaErr: unknown) {
+            const statusCode = nvidiaErr instanceof NvidiaNimError ? nvidiaErr.statusCode : 502;
+            const errorCode = nvidiaErr instanceof NvidiaNimError ? nvidiaErr.code : 'NVIDIA_PIPELINE_ERROR';
+            const errorMessage =
+              nvidiaErr instanceof Error ? nvidiaErr.message : 'NVIDIA NIM video generation failed.';
+
+            task.status = errorCode === 'CANCELED' ? 'canceled' : 'failed';
+            task.error = errorMessage;
+            task.message = errorMessage;
+            task.updatedAt = Date.now();
+            tasksStore.set(taskId, task);
+
+            console.error(`[NVIDIA NIM Error ${statusCode}]:`, errorMessage);
+            return res.status(statusCode).json({
+              success: false,
+              taskId,
+              provider: 'nvidia',
+              model: selectedModel,
+              status: task.status,
+              code: errorCode,
+              error: errorMessage,
+            });
+          } finally {
+            nvidiaTaskControllers.delete(taskId);
+          }
+        }
+
+        // Async background execution for polling clients (waitForCompletion: false)
+        void (async () => {
+          try {
+            const result = await runNvidiaPipeline();
+            if (task.status === 'canceled') return;
+
+            task.status = 'completed';
+            task.progress = 100;
+            task.message = 'NVIDIA NIM video rendering complete!';
+            task.videoUrl = result.videoUrl;
+            task.thumbnailUrl = result.thumbnailUrl;
+            task.enhancedPrompt = result.enhancedPrompt;
+            task.completedAt = Date.now();
+            task.updatedAt = Date.now();
+            tasksStore.set(taskId, task);
+          } catch (nvidiaErr: unknown) {
+            const errorCode = nvidiaErr instanceof NvidiaNimError ? nvidiaErr.code : 'NVIDIA_PIPELINE_ERROR';
+            const errorMessage =
+              nvidiaErr instanceof Error ? nvidiaErr.message : 'NVIDIA NIM video generation failed.';
+
+            if (task.status !== 'canceled') {
+              task.status = errorCode === 'CANCELED' ? 'canceled' : 'failed';
+              task.error = errorMessage;
+              task.message = errorMessage;
+              task.updatedAt = Date.now();
+              tasksStore.set(taskId, task);
+            }
+            console.error('[NVIDIA NIM Async Pipeline Error]:', errorMessage);
+          } finally {
+            nvidiaTaskControllers.delete(taskId);
+          }
+        })();
+
+        return res.json({
+          success: true,
+          taskId,
+          provider: 'nvidia',
+          model: selectedModel,
+          status: 'processing',
+          progress: task.progress,
+          message: task.message,
+          estimatedTimeSec: 45,
+          prompt: cleanPrompt,
+        });
+      }
 
       // ==========================================
       // 1. REPLICATE VIDEO DIFFUSION PIPELINE
@@ -701,11 +949,12 @@ export const createApiRouter = (): Router => {
         });
       }
 
-      // If already completed or failed, return immediately
-      if (task.status === 'completed' || task.status === 'failed') {
+      // If already completed, failed, or canceled, return immediately
+      if (task.status === 'completed' || task.status === 'failed' || task.status === 'canceled') {
         return res.json({
-          success: true,
+          success: task.status === 'completed',
           taskId: task.id,
+          provider: task.provider,
           status: task.status,
           progress: task.progress,
           message: task.message,
@@ -713,12 +962,29 @@ export const createApiRouter = (): Router => {
           thumbnailUrl: task.thumbnailUrl,
           model: task.model,
           prompt: task.prompt,
+          enhancedPrompt: task.enhancedPrompt,
           error: task.error,
           completedAt: task.completedAt,
         });
       }
 
       const elapsedSec = (Date.now() - task.createdAt) / 1000;
+
+      // 0. NVIDIA NIM IN-FLIGHT STATUS
+      if (task.provider === 'nvidia') {
+        return res.json({
+          success: true,
+          taskId: task.id,
+          provider: 'nvidia',
+          status: task.status,
+          progress: task.progress,
+          message: task.message,
+          model: task.model,
+          prompt: task.prompt,
+          enhancedPrompt: task.enhancedPrompt,
+          elapsedSec: Math.round(elapsedSec),
+        });
+      }
 
       // 1. POLL REPLICATE API
       if (task.provider === 'replicate' && task.remoteId) {
@@ -914,6 +1180,14 @@ export const createApiRouter = (): Router => {
 
     if (!task) {
       return res.status(404).json({ success: false, error: 'Task not found' });
+    }
+
+    if (task.provider === 'nvidia') {
+      const controller = nvidiaTaskControllers.get(taskId);
+      if (controller) {
+        controller.abort();
+        nvidiaTaskControllers.delete(taskId);
+      }
     }
 
     if (task.provider === 'replicate' && task.remoteId) {

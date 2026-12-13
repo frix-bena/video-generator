@@ -14,7 +14,8 @@ import {
   Video, 
   SlidersHorizontal,
   X,
-  Cpu
+  Cpu,
+  Wand2
 } from 'lucide-react';
 import { Project, AspectRatio, CameraTrajectory } from '../types/cinegen';
 import { VOICES_LIBRARY } from '../data/voices';
@@ -52,8 +53,11 @@ export const ChatInterface: React.FC = () => {
   const [showDirectorTools, setShowDirectorTools] = useState<boolean>(true);
   const [selectedModel, setSelectedModel] = useState<string>('minimax/video-01');
   const [models, setModels] = useState<VideoModelInfo[]>([]);
+  const [hasNvidia, setHasNvidia] = useState<boolean>(false);
   const [hasReplicate, setHasReplicate] = useState<boolean>(false);
+  const [hasMiniMax, setHasMiniMax] = useState<boolean>(false);
   const [hasFal, setHasFal] = useState<boolean>(false);
+  const [enhanceWithNemotron, setEnhanceWithNemotron] = useState<boolean>(true);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -65,7 +69,9 @@ export const ChatInterface: React.FC = () => {
         setModels(data.models);
         setSelectedModel(data.defaultModel || data.models[0].id);
       }
+      setHasNvidia(Boolean(data.hasNvidiaKey));
       setHasReplicate(data.hasReplicateToken);
+      setHasMiniMax(Boolean(data.hasMiniMaxKey));
       setHasFal(data.hasFalKey);
     }).catch((err) => {
       console.warn('Failed to load video models:', err);
@@ -325,49 +331,72 @@ export const ChatInterface: React.FC = () => {
     try {
       // 1. Submit video generation task to backend API
       let remoteVideoUrl: string | undefined;
+      let remoteThumbnailUrl: string | undefined;
+      let enhancedPromptText: string | undefined;
+      const isNvidiaSelected =
+        selectedModel.startsWith('nvidia/') ||
+        (hasNvidia && !hasReplicate && !hasMiniMax && !hasFal && selectedModel !== 'simulation/cinegen-diffusion');
+
       try {
         const initTask = await VideoApiService.generateVideo({
           prompt: text,
           model: selectedModel,
           aspectRatio: activeAspectRatio,
           duration: 6,
+          waitForCompletion: false,
+          enhancePrompt: isNvidiaSelected ? enhanceWithNemotron : false,
         });
 
-        // 2. Poll for video completion
-        const completedTask = await VideoApiService.pollVideoUntilComplete(
-          initTask.taskId,
-          (statusUpdate: VideoTaskResponse) => {
-            setMessages((prev) =>
-              prev.map((m) => {
-                if (m.id === agentMsgId) {
-                  return {
-                    ...m,
-                    generationProgress: {
-                      stage: statusUpdate.progress >= 90 ? 'done' : 'generating',
-                      percent: statusUpdate.progress,
-                      message: statusUpdate.message || 'Generating realistic video frames...',
-                    },
-                  };
-                }
-                return m;
-              })
-            );
-          },
-          undefined,
-          1500
-        );
+        // 2. Poll for video completion (or use result immediately if already completed)
+        const completedTask =
+          initTask.status === 'completed' && initTask.videoUrl
+            ? initTask
+            : await VideoApiService.pollVideoUntilComplete(
+                initTask.taskId,
+                (statusUpdate: VideoTaskResponse) => {
+                  setMessages((prev) =>
+                    prev.map((m) => {
+                      if (m.id === agentMsgId) {
+                        return {
+                          ...m,
+                          generationProgress: {
+                            stage: statusUpdate.progress >= 90 ? 'done' : 'generating',
+                            percent: statusUpdate.progress,
+                            message: statusUpdate.message || 'Generating realistic video frames...',
+                          },
+                        };
+                      }
+                      return m;
+                    })
+                  );
+                },
+                undefined,
+                1500
+              );
 
         if (completedTask && completedTask.videoUrl) {
           remoteVideoUrl = completedTask.videoUrl;
         }
+        if (completedTask && completedTask.thumbnailUrl) {
+          remoteThumbnailUrl = completedTask.thumbnailUrl;
+        }
+        if (completedTask && completedTask.enhancedPrompt) {
+          enhancedPromptText = completedTask.enhancedPrompt;
+        }
       } catch (apiErr) {
+        if (isNvidiaSelected) {
+          throw apiErr;
+        }
         console.warn('[ChatInterface] Video API call warning (using fallback engine):', apiErr);
       }
 
       // 3. Build project structure and attach the generated MP4 video URL
-      const generatedProject = await AiGeneratorService.generateProjectFromPrompt(text);
+      const generatedProject = await AiGeneratorService.generateProjectFromPrompt(enhancedPromptText || text);
       if (remoteVideoUrl) {
         generatedProject.videoUrl = remoteVideoUrl;
+      }
+      if (remoteThumbnailUrl) {
+        generatedProject.thumbnailUrl = remoteThumbnailUrl;
       }
       generatedProject.aiModel = selectedModel;
       generatedProject.aspectRatio = activeAspectRatio;
@@ -377,12 +406,16 @@ export const ChatInterface: React.FC = () => {
       setMessages((prev) =>
         prev.map((m) => {
           if (m.id === agentMsgId) {
+            const enhancedNote = enhancedPromptText
+              ? `\n\n✨ **Nemotron Enhanced Prompt:** "${enhancedPromptText}"`
+              : '';
             return {
               ...m,
               isGenerating: false,
               project: generatedProject,
-              text: `🎬 Here is your generated video: **${generatedProject.title}**!\n\nSynthesized with **${selectedModel}** into a high-definition .MP4 stream with synchronized voice narration. You can play the video, scrub the timeline, customize narrator voice, or download the master video below.`,
+              text: `🎬 Here is your generated video: **${generatedProject.title}**!\n\nSynthesized with **${selectedModel}** into a high-definition .MP4 stream with synchronized voice narration. You can play the video, scrub the timeline, customize narrator voice, or download the master video below.${enhancedNote}`,
               actions: [
+                ...(enhancedPromptText ? ['Enhanced prompt with NVIDIA Nemotron'] : []),
                 `Rendered MP4 video with ${selectedModel}`,
                 'Synchronized voiceover audio narration',
                 'Mastered audio score and subtitles',
@@ -397,13 +430,17 @@ export const ChatInterface: React.FC = () => {
       audioEngine.playSFX('chime');
     } catch (err) {
       console.error('[ChatInterface] Video generation failed:', err);
+      const errMessage =
+        err instanceof Error && err.message
+          ? err.message
+          : 'I encountered an issue generating your video. Please try again or refine your prompt.';
       setMessages((prev) =>
         prev.map((m) => {
           if (m.id === agentMsgId) {
             return {
               ...m,
               isGenerating: false,
-              text: `⚠️ I encountered an issue generating your video. Please try again or refine your prompt.`,
+              text: `⚠️ **Video Generation Error**\n\n${errMessage}`,
             };
           }
           return m;
@@ -628,6 +665,7 @@ export const ChatInterface: React.FC = () => {
                       ))
                     ) : (
                       <>
+                        <option value="nvidia/stable-video-diffusion">NVIDIA NIM (FLUX.1 + Stable Video Diffusion)</option>
                         <option value="minimax/video-01">Minimax Video-01</option>
                         <option value="luma/ray">Luma Dream Machine</option>
                         <option value="kwaivgi/kling-v1.6-standard">Kling Video v1.6</option>
@@ -641,11 +679,44 @@ export const ChatInterface: React.FC = () => {
                   </select>
                 </div>
 
+                {/* Optional Nemotron Prompt Enhancer Toggle */}
+                {(selectedModel.startsWith('nvidia/') || hasNvidia) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEnhanceWithNemotron((prev) => !prev);
+                      audioEngine.playSFX('click');
+                    }}
+                    title="Expand short prompts into vivid cinematic motion prompts using NVIDIA Nemotron 3.5 Lightning before generating the keyframe"
+                    className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold transition-all cursor-pointer shadow-md ${
+                      enhanceWithNemotron
+                        ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                        : 'bg-slate-900/90 border-slate-700 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Wand2 className={`h-3 w-3 ${enhanceWithNemotron ? 'text-emerald-400' : 'text-slate-500'}`} />
+                    <span>Enhance Prompt with Nemotron</span>
+                    <span className={`px-1.5 py-0.2 rounded text-[10px] font-mono ${enhanceWithNemotron ? 'bg-emerald-500/30 text-emerald-200' : 'bg-slate-800 text-slate-400'}`}>
+                      {enhanceWithNemotron ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
+                )}
+
                 {/* API Key Connection Status Indicator */}
                 <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/90 border border-pink-500/20 text-[11px] font-mono shadow-md">
-                  <span className={`h-2 w-2 rounded-full ${hasReplicate || hasFal ? 'bg-emerald-400 animate-pulse' : 'bg-pink-400'}`} />
+                  <span className={`h-2 w-2 rounded-full ${hasNvidia || hasReplicate || hasMiniMax || hasFal ? 'bg-emerald-400 animate-pulse' : 'bg-pink-400'}`} />
                   <span className="text-slate-300 font-semibold">
-                    {hasReplicate ? 'Replicate Live' : hasFal ? 'Fal.ai Live' : 'Autonomous Engine'}
+                    {selectedModel.startsWith('nvidia/') && hasNvidia
+                      ? 'NVIDIA NIM Live'
+                      : hasReplicate
+                      ? 'Replicate Live'
+                      : hasNvidia
+                      ? 'NVIDIA NIM Live'
+                      : hasMiniMax
+                      ? 'MiniMax Live'
+                      : hasFal
+                      ? 'Fal.ai Live'
+                      : 'Autonomous Engine'}
                   </span>
                 </div>
               </div>
