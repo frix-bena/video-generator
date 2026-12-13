@@ -98,6 +98,15 @@ export interface VideoTaskResponse {
   enhancedPrompt?: string;
   fallbackUsed?: boolean;
   fallbackReason?: string;
+  renderMode?: string;
+  renderNote?: string;
+  metadata?: {
+    renderMode: string;
+    renderNote: string;
+    keyframeModel?: string;
+    videoModel?: string;
+    cloudFallbackUsed?: boolean;
+  };
   code?: string;
   error?: string;
   elapsedSec?: number;
@@ -108,29 +117,16 @@ const API_BASE = '/api';
 
 const OFFLINE_FALLBACK_MODELS: VideoModelInfo[] = [
   {
-    id: 'stabilityai/stable-video-diffusion',
-    name: 'NVIDIA Director + FLUX.1 + SVD',
+    id: 'wan-ai/wan2.2-animate-2-14b',
+    name: 'NVIDIA Director + FLUX + Wan 2.2',
     provider: 'nvidia',
     pipeline: 'text-to-video',
-    description: 'FLUX.1-dev 1024×576 keyframe animated via Stable Video Diffusion with Nemotron 3.5 Prompt Director',
+    description: 'FLUX.2-klein-4b 1024×576 keyframe animated via Wan 2.2 / Cosmos with automatic local motion synthesis fallback',
     badge: 'NVIDIA T2V',
-    isAvailable: false,
-    supportsReferenceImage: false,
-    supportsPromptDirector: true,
-    maxDuration: 4,
-    supportedAspectRatios: ['16:9'],
-  },
-  {
-    id: 'wan-ai/wan2.2-animate-2-14b',
-    name: 'NVIDIA Wan 2.2 Animate (14B)',
-    provider: 'nvidia',
-    pipeline: 'character-animation',
-    description: 'Character animation & motion transfer via Wan 2.2 Animate',
-    badge: 'Wan 2.2 Animate',
     isAvailable: false,
     supportsReferenceImage: true,
     supportsPromptDirector: true,
-    maxDuration: 5,
+    maxDuration: 4,
     supportedAspectRatios: ['16:9', '9:16', '1:1'],
   },
   {
@@ -138,7 +134,7 @@ const OFFLINE_FALLBACK_MODELS: VideoModelInfo[] = [
     name: 'NVIDIA Cosmos 1.0 World Model',
     provider: 'nvidia',
     pipeline: 'world-simulation',
-    description: 'Physics-aware world simulation with automatic FLUX + SVD fallback on quota limits',
+    description: 'Physics-aware world simulation with automatic FLUX keyframe + video synthesis fallback',
     badge: 'Cosmos World',
     isAvailable: false,
     supportsReferenceImage: true,

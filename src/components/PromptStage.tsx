@@ -54,7 +54,7 @@ export const PromptStage: React.FC<PromptStageProps> = ({ onGenerate, isLoading 
   const [is3DModeActive, setIs3DModeActive] = useState<boolean>(true);
   const [selectedStyleTag, setSelectedStyleTag] = useState<string | null>('cinematic');
   const [isEnhancing, setIsEnhancing] = useState<boolean>(false);
-  const [selectedModel, setSelectedModel] = useState<string>('stabilityai/stable-video-diffusion');
+  const [selectedModel, setSelectedModel] = useState<string>('wan-ai/wan2.2-animate-2-14b');
   const [models, setModels] = useState<VideoModelInfo[]>([]);
   const [hasNvidia, setHasNvidia] = useState<boolean>(false);
   const [hasReplicate, setHasReplicate] = useState<boolean>(false);
@@ -309,8 +309,7 @@ export const PromptStage: React.FC<PromptStageProps> = ({ onGenerate, isLoading 
                     </>
                   ) : (
                     <>
-                      <option value="stabilityai/stable-video-diffusion">NVIDIA Director + FLUX.1 + SVD</option>
-                      <option value="wan-ai/wan2.2-animate-2-14b">NVIDIA Wan 2.2 Animate (14B)</option>
+                      <option value="wan-ai/wan2.2-animate-2-14b">NVIDIA Director + FLUX + Wan 2.2</option>
                       <option value="nvidia/cosmos-1_0-diffusion-7b">NVIDIA Cosmos 1.0 World Model</option>
                       <option value="minimax/video-01">MiniMax Video-01 (Replicate)</option>
                       <option value="luma/ray">Luma Dream Machine (Ray)</option>

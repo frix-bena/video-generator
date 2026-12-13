@@ -4,21 +4,39 @@
  * Uses native `fetch` (no external SDKs) to call NVIDIA NIM endpoints:
  * 1. Prompt Enhancer: POST ${NVIDIA_INTEGRATE_BASE_URL}/chat/completions (nvidia/nemotron-3.5-lightning-30b-a3b)
  * 2. Keyframe Generation: POST ${NVIDIA_GENAI_BASE_URL}/${modelId} (default: black-forest-labs/flux.2-klein-4b + automatic fallbacks)
- * 3. Video Animation: POST ${NVIDIA_GENAI_BASE_URL}/stabilityai/stable-video-diffusion
+ * 3. Video Synthesis: POST ${NVIDIA_GENAI_BASE_URL}/${videoModel} (wan-ai/wan2.2-animate-2-14b -> nvidia/cosmos-1_0-diffusion-7b)
+ *    with automatic fallback on HTTP 404/410 to Replicate/Fal.ai image-to-video or local FFmpeg Ken Burns motion synthesis.
  */
 
 import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 
 export const DEFAULT_NVIDIA_BASE_URL = 'https://integrate.api.nvidia.com/v1';
 export const DEFAULT_NVIDIA_GENAI_BASE_URL = 'https://ai.api.nvidia.com/v1/genai';
 export const DEFAULT_NVIDIA_IMAGE_MODEL = 'black-forest-labs/flux.2-klein-4b';
 export const DEFAULT_NVIDIA_IMAGE_FALLBACK_MODELS =
   'black-forest-labs/flux-3-image-klein,qwen/qwen-image,black-forest-labs/flux.1-schnell';
-export const DEFAULT_NVIDIA_VIDEO_MODEL = 'stabilityai/stable-video-diffusion';
+export const DEFAULT_NVIDIA_VIDEO_MODEL = 'wan-ai/wan2.2-animate-2-14b';
+export const DEFAULT_NVIDIA_VIDEO_FALLBACK_MODELS = 'nvidia/cosmos-1_0-diffusion-7b';
+
+const DEPRECATED_NVIDIA_VIDEO_MODELS = new Set([
+  'stabilityai/stable-video-diffusion',
+  'nvidia/stable-video-diffusion',
+]);
 
 export const MAX_IMAGE_PROMPT_CHARS = 780;
 
-export const MAX_SVD_KEYFRAME_BYTES = 180 * 1024; // 180 KB safety ceiling for inline SVD JSON payloads
+export const MAX_SVD_KEYFRAME_BYTES = 180 * 1024; // 180 KB safety ceiling for inline video synthesis JSON payloads
+
+export function normalizeNvidiaVideoModel(modelId?: string): string {
+  const trimmed = modelId?.trim();
+  if (!trimmed || DEPRECATED_NVIDIA_VIDEO_MODELS.has(trimmed.toLowerCase())) {
+    return DEFAULT_NVIDIA_VIDEO_MODEL;
+  }
+  return trimmed;
+}
 
 export const NVIDIA_NEMOTRON_MODEL =
   process.env.NVIDIA_DIRECTOR_MODEL?.trim() || 'nvidia/nemotron-3.5-lightning-30b-a3b';
@@ -27,13 +45,28 @@ export const NVIDIA_IMAGE_MODEL_ID =
 export const NVIDIA_FLUX_ENDPOINT = `${(
   process.env.NVIDIA_GENAI_BASE_URL?.trim() || DEFAULT_NVIDIA_GENAI_BASE_URL
 ).replace(/\/+$/, '')}/${NVIDIA_IMAGE_MODEL_ID}`;
-export const NVIDIA_SVD_ENDPOINT = `${(
+export const NVIDIA_VIDEO_MODEL_ID = normalizeNvidiaVideoModel(process.env.NVIDIA_VIDEO_MODEL);
+export const NVIDIA_VIDEO_ENDPOINT = `${(
   process.env.NVIDIA_GENAI_BASE_URL?.trim() || DEFAULT_NVIDIA_GENAI_BASE_URL
-).replace(/\/+$/, '')}/${process.env.NVIDIA_VIDEO_MODEL?.trim() || DEFAULT_NVIDIA_VIDEO_MODEL}`;
-export const NVIDIA_VIDEO_MODEL_ID =
-  process.env.NVIDIA_VIDEO_MODEL?.trim() || DEFAULT_NVIDIA_VIDEO_MODEL;
+).replace(/\/+$/, '')}/${NVIDIA_VIDEO_MODEL_ID}`;
+/** @deprecated Alias kept for backward compatibility; resolves to active NVIDIA video model endpoint. */
+export const NVIDIA_SVD_ENDPOINT = NVIDIA_VIDEO_ENDPOINT;
 
 export type NvidiaStage = 'config' | 'prompt_enhance' | 'keyframe' | 'video';
+
+export type VideoRenderMode =
+  | 'nvidia-cloud-video'
+  | 'nvidia-keyframe-replicate-i2v'
+  | 'nvidia-keyframe-fal-i2v'
+  | 'nvidia-keyframe-local-motion';
+
+export interface VideoRenderMetadata {
+  renderMode: VideoRenderMode;
+  renderNote: string;
+  keyframeModel?: string;
+  videoModel?: string;
+  cloudFallbackUsed?: boolean;
+}
 
 export interface NvidiaNimConfig {
   apiKey: string;
@@ -42,6 +75,7 @@ export interface NvidiaNimConfig {
   imageModel: string;
   imageFallbackModels: string[];
   videoModel: string;
+  videoFallbackModels: string[];
 }
 
 export interface NvidiaKeyframeResult {
@@ -54,11 +88,18 @@ export interface NvidiaKeyframeResult {
 export interface NvidiaAnimatedVideoResult {
   videoUrl: string;
   mimeType: string;
+  model: string;
+  renderMode: VideoRenderMode;
+  renderNote: string;
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+  metadata: VideoRenderMetadata;
 }
 
 export interface NvidiaVideoPipelineParams {
   prompt: string;
   enhancePrompt?: boolean;
+  aspectRatio?: string;
   width?: number;
   height?: number;
   steps?: number;
@@ -66,16 +107,28 @@ export interface NvidiaVideoPipelineParams {
   svdCfgScale?: number;
   seed?: number;
   signal?: AbortSignal;
-  onProgress?: (update: { progress: number; message: string; enhancedPrompt?: string }) => void;
+  onProgress?: (update: {
+    progress: number;
+    message: string;
+    enhancedPrompt?: string;
+    fallbackUsed?: boolean;
+    resolvedModel?: string;
+  }) => void;
 }
 
 export interface NvidiaVideoPipelineResult {
   provider: 'nvidia';
   model: string;
+  resolvedModel: string;
   prompt: string;
   enhancedPrompt?: string;
   videoUrl: string;
   thumbnailUrl: string;
+  renderMode: VideoRenderMode;
+  renderNote: string;
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+  metadata: VideoRenderMetadata;
 }
 
 export class NvidiaNimError extends Error {
@@ -131,6 +184,58 @@ export function getNvidiaImageModelCandidates(
 }
 
 /**
+ * Parses a comma-separated fallback video model list from environment variables or defaults,
+ * stripping any deprecated NVIDIA SVD model IDs.
+ */
+export function parseVideoFallbackModelList(raw?: string): string[] {
+  const source = raw?.trim() || DEFAULT_NVIDIA_VIDEO_FALLBACK_MODELS;
+  return source
+    .split(',')
+    .map((m) => m.trim())
+    .filter((m) => Boolean(m) && !DEPRECATED_NVIDIA_VIDEO_MODELS.has(m.toLowerCase()));
+}
+
+/**
+ * Returns the deduplicated ordered list of hosted NVIDIA video models to try:
+ * [NVIDIA_VIDEO_MODEL, ...NVIDIA_VIDEO_FALLBACK_MODELS, NVIDIA_WORLD_MODEL]
+ * Default order: ['wan-ai/wan2.2-animate-2-14b', 'nvidia/cosmos-1_0-diffusion-7b']
+ */
+export function getNvidiaVideoModelCandidates(
+  primaryOverride?: string,
+  fallbacksOverride?: string[]
+): string[] {
+  const primary = normalizeNvidiaVideoModel(
+    primaryOverride?.trim() || process.env.NVIDIA_VIDEO_MODEL
+  );
+  const fallbacks =
+    fallbacksOverride ?? parseVideoFallbackModelList(process.env.NVIDIA_VIDEO_FALLBACK_MODELS);
+  const worldModel = process.env.NVIDIA_WORLD_MODEL?.trim();
+
+  const ordered = [
+    primary,
+    ...fallbacks,
+    ...(worldModel ? [worldModel] : []),
+    DEFAULT_NVIDIA_VIDEO_MODEL,
+    'nvidia/cosmos-1_0-diffusion-7b',
+  ];
+
+  const seen = new Set<string>();
+  const candidates: string[] = [];
+  for (const modelId of ordered) {
+    const clean = modelId.trim();
+    if (
+      clean &&
+      !DEPRECATED_NVIDIA_VIDEO_MODELS.has(clean.toLowerCase()) &&
+      !seen.has(clean)
+    ) {
+      seen.add(clean);
+      candidates.push(clean);
+    }
+  }
+  return candidates;
+}
+
+/**
  * Reads NVIDIA NIM credentials and URLs dynamically from environment variables.
  */
 export function getNvidiaConfig(): NvidiaNimConfig {
@@ -145,7 +250,8 @@ export function getNvidiaConfig(): NvidiaNimConfig {
   ).replace(/\/+$/, '');
   const imageModel = process.env.NVIDIA_IMAGE_MODEL?.trim() || DEFAULT_NVIDIA_IMAGE_MODEL;
   const imageFallbackModels = parseFallbackModelList(process.env.NVIDIA_IMAGE_FALLBACK_MODELS);
-  const videoModel = process.env.NVIDIA_VIDEO_MODEL?.trim() || DEFAULT_NVIDIA_VIDEO_MODEL;
+  const videoModel = normalizeNvidiaVideoModel(process.env.NVIDIA_VIDEO_MODEL);
+  const videoFallbackModels = parseVideoFallbackModelList(process.env.NVIDIA_VIDEO_FALLBACK_MODELS);
 
   return {
     apiKey,
@@ -154,6 +260,7 @@ export function getNvidiaConfig(): NvidiaNimConfig {
     imageModel,
     imageFallbackModels,
     videoModel,
+    videoFallbackModels,
   };
 }
 
@@ -291,7 +398,7 @@ function buildNvidiaHttpError(
       : stage === 'keyframe'
       ? `NVIDIA keyframe generation${modelId ? ` (${modelId})` : ''}`
       : stage === 'video'
-      ? 'Stable Video Diffusion animation'
+      ? `NVIDIA video synthesis${modelId ? ` (${modelId})` : ''}`
       : 'NVIDIA NIM configuration';
 
   if (status === 401) {
@@ -413,7 +520,7 @@ async function fetchWithTimeout(
           ? 'Nemotron prompt enhancement'
           : stage === 'keyframe'
           ? 'NVIDIA keyframe generation'
-          : 'Stable Video Diffusion animation';
+          : 'NVIDIA video synthesis';
       throw new NvidiaNimError(
         `NVIDIA NIM upstream request timed out after ${Math.round(timeoutMs / 1000)}s during ${stageLabel}. Please try again.`,
         504,
@@ -718,8 +825,8 @@ async function encodeJpegBuffer(
 }
 
 /**
- * Ensures an inline image data URI is compatible with NVIDIA's hosted
- * `stabilityai/stable-video-diffusion` endpoint (inline JPEG/PNG data URI under ~200 KB).
+ * Ensures an inline image data URI stays within size limits for NVIDIA's hosted
+ * video synthesis endpoints (inline JPEG/PNG data URI under ~200 KB).
  *
  * If the image payload exceeds `maxBytes` (default 180 KB), compresses and resizes it to
  * `1024x576` JPEG (starting at quality 80 and stepping down if needed to stay under limit).
@@ -761,7 +868,7 @@ export async function compressKeyframeForSvd(
   console.log(
     `[NVIDIA NIM] Keyframe payload is ${Math.round(dataUriBytes / 1024)} KB (raw ${Math.round(
       rawBuffer.length / 1024
-    )} KB, ${originalMime}); compressing to ${targetWidth}x${targetHeight} JPEG for Stable Video Diffusion...`
+    )} KB, ${originalMime}); compressing to ${targetWidth}x${targetHeight} JPEG for NVIDIA video synthesis...`
   );
 
   const attempts: Array<{ width: number; height: number; quality: number }> = [
@@ -997,73 +1104,71 @@ export async function generateKeyframeWithFlux(
 }
 
 /**
- * 2B. Video Animation via NVIDIA GenAI Stable Video Diffusion
- * Compresses oversized keyframes (<180 KB JPEG) and animates into a video clip.
+ * Builds a model-compatible payload for NVIDIA hosted video synthesis endpoints.
  */
-export async function animateKeyframeWithSvd(
+export function buildNvidiaVideoPayload(
+  modelId: string,
   imageDataUri: string,
   options?: {
-    apiKey?: string;
+    prompt?: string;
     cfgScale?: number;
     seed?: number;
-    signal?: AbortSignal;
   }
-): Promise<NvidiaAnimatedVideoResult> {
-  const apiKey = requireNvidiaApiKey(options?.apiKey);
-  const { genaiBaseUrl, videoModel } = getNvidiaConfig();
-  const endpoint = `${genaiBaseUrl}/${videoModel}`;
+): Record<string, unknown> {
+  const normalized = modelId.toLowerCase();
+  const cleanPrompt = options?.prompt
+    ? sanitizeNvidiaImagePrompt(options.prompt, MAX_IMAGE_PROMPT_CHARS)
+    : undefined;
 
-  const svdImageUri = await compressKeyframeForSvd(imageDataUri);
-
-  const response = await fetchWithTimeout(
-    endpoint,
-    {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-      },
-      body: JSON.stringify({
-        image: svdImageUri,
-        cfg_scale: options?.cfgScale ?? 2.5,
-        seed: options?.seed ?? 0,
-      }),
-    },
-    120_000,
-    'video',
-    options?.signal
-  );
-
-  if (!response.ok) {
-    const errText = await response.text();
-    throw buildNvidiaHttpError(response.status, errText, 'video');
+  if (normalized.includes('wan2.2') || normalized.includes('cosmos')) {
+    return {
+      ...(cleanPrompt ? { prompt: cleanPrompt } : {}),
+      image: imageDataUri,
+      seed: options?.seed ?? 0,
+    };
   }
 
-  const data = (await response.json()) as Record<string, any>;
+  return {
+    ...(cleanPrompt ? { prompt: cleanPrompt } : {}),
+    image: imageDataUri,
+    cfg_scale: options?.cfgScale ?? 2.5,
+    seed: options?.seed ?? 0,
+  };
+}
+
+/**
+ * Extracts a playable MP4 URL or base64 data URI from an NVIDIA GenAI video JSON response.
+ */
+function extractNvidiaVideoUrl(data: Record<string, any>, modelId: string): string {
   const firstArtifact = Array.isArray(data?.artifacts) ? data.artifacts[0] : undefined;
 
   if (firstArtifact?.finishReason === 'CONTENT_FILTERED') {
     throw new NvidiaNimError(
-      'NVIDIA Stable Video Diffusion filtered this frame for safety compliance. Please try a different prompt.',
+      `NVIDIA video model (${modelId}) filtered this frame for safety compliance. Please try a different prompt.`,
       400,
       'CONTENT_FILTERED',
       'video'
     );
   }
 
+  const nestedVideo =
+    data?.video && typeof data.video === 'object' ? data.video.url || data.video.base64 : undefined;
+  const firstOutput = Array.isArray(data?.output) ? data.output[0] : data?.output;
   const rawVideo: unknown =
-    data?.video ||
+    (typeof data?.video === 'string' && data.video) ||
+    nestedVideo ||
     firstArtifact?.base64 ||
     firstArtifact?.video ||
+    firstArtifact?.url ||
     data?.video_url ||
     data?.url ||
     data?.b64_json ||
-    data?.output;
+    (typeof firstOutput === 'string' && firstOutput) ||
+    (firstOutput && typeof firstOutput === 'object' && (firstOutput.video || firstOutput.url));
 
   if (typeof rawVideo !== 'string' || !rawVideo.trim()) {
     throw new NvidiaNimError(
-      'NVIDIA Stable Video Diffusion succeeded but did not return a video payload.',
+      `NVIDIA video model (${modelId}) succeeded but did not return a video payload.`,
       502,
       'EMPTY_VIDEO_RESPONSE',
       'video'
@@ -1071,28 +1176,746 @@ export async function animateKeyframeWithSvd(
   }
 
   const trimmed = rawVideo.trim();
-
-  // If upstream returned a remote video URL, pass it through directly
-  if (/^https?:\/\//i.test(trimmed)) {
-    return { videoUrl: trimmed, mimeType: 'video/mp4' };
+  if (/^https?:\/\//i.test(trimmed) || /^data:video\//i.test(trimmed)) {
+    return trimmed;
   }
 
-  // If already a video data URL, return directly
-  if (/^data:video\//i.test(trimmed)) {
-    return { videoUrl: trimmed, mimeType: 'video/mp4' };
-  }
-
-  // Normalize raw base64 video payload into a playable MP4 data URL
   const cleanBase64 = stripDataUriPrefix(trimmed);
-  return {
-    videoUrl: `data:video/mp4;base64,${cleanBase64}`,
-    mimeType: 'video/mp4',
+  return `data:video/mp4;base64,${cleanBase64}`;
+}
+
+/**
+ * Hands off a generated FLUX keyframe to Replicate's image-to-video endpoint when
+ * REPLICATE_API_TOKEN is configured and hosted NVIDIA video endpoints return 404/410.
+ */
+async function handoffKeyframeToReplicateI2V(
+  imageDataUri: string,
+  options?: {
+    prompt?: string;
+    aspectRatio?: string;
+    signal?: AbortSignal;
+  }
+): Promise<{ videoUrl: string; model: string }> {
+  const token = process.env.REPLICATE_API_TOKEN?.trim() || '';
+  if (token.length <= 5) {
+    throw new Error('REPLICATE_API_TOKEN is not configured');
+  }
+
+  const model = process.env.REPLICATE_I2V_MODEL?.trim() || 'minimax/video-01';
+  const endpoint = model.includes('/')
+    ? `https://api.replicate.com/v1/models/${model}/predictions`
+    : 'https://api.replicate.com/v1/predictions';
+
+  const cleanPrompt = (options?.prompt || 'Smooth cinematic camera motion, photorealistic scene').trim();
+  const input: Record<string, unknown> = model.includes('minimax')
+    ? {
+        prompt: cleanPrompt,
+        first_frame_image: imageDataUri,
+        prompt_optimizer: true,
+      }
+    : {
+        prompt: cleanPrompt,
+        image: imageDataUri,
+        ...(options?.aspectRatio ? { aspect_ratio: options.aspectRatio } : {}),
+      };
+
+  const body = model.includes('/')
+    ? JSON.stringify({ input })
+    : JSON.stringify({ model, input });
+
+  const res = await fetchWithTimeout(
+    endpoint,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Prefer: 'wait',
+      },
+      body,
+    },
+    120_000,
+    'video',
+    options?.signal
+  );
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Replicate i2v returned HTTP ${res.status}: ${extractUpstreamErrorDetail(errText)}`);
+  }
+
+  let prediction = (await res.json()) as Record<string, any>;
+  const extractReplicateUrl = (pred: Record<string, any>): string | undefined => {
+    const out = pred?.output;
+    const candidate = Array.isArray(out)
+      ? out[0]
+      : typeof out === 'string'
+      ? out
+      : out?.video || out?.url;
+    return typeof candidate === 'string' && candidate.trim() ? candidate.trim() : undefined;
   };
+
+  if (prediction.status === 'succeeded') {
+    const url = extractReplicateUrl(prediction);
+    if (url) return { videoUrl: url, model };
+  }
+
+  const predictionId = String(prediction.id || '');
+  if (!predictionId) {
+    throw new Error('Replicate i2v did not return a prediction ID');
+  }
+
+  const startTime = Date.now();
+  const timeoutMs = 180_000;
+  while (Date.now() - startTime < timeoutMs) {
+    if (options?.signal?.aborted) {
+      throw new NvidiaNimError('Video generation was canceled.', 499, 'CANCELED', 'video');
+    }
+    await new Promise((r) => setTimeout(r, 2500));
+    const pollRes = await fetchWithTimeout(
+      `https://api.replicate.com/v1/predictions/${predictionId}`,
+      { headers: { Authorization: `Bearer ${token}` } },
+      30_000,
+      'video',
+      options?.signal
+    );
+    if (!pollRes.ok) continue;
+    prediction = (await pollRes.json()) as Record<string, any>;
+    if (prediction.status === 'succeeded') {
+      const url = extractReplicateUrl(prediction);
+      if (url) return { videoUrl: url, model };
+      throw new Error('Replicate i2v succeeded without an output URL');
+    }
+    if (prediction.status === 'failed' || prediction.status === 'canceled') {
+      throw new Error(String(prediction.error || 'Replicate i2v failed'));
+    }
+  }
+
+  throw new Error('Replicate i2v timed out waiting for completion');
+}
+
+/**
+ * Hands off a generated FLUX keyframe to Fal.ai's image-to-video queue endpoint when
+ * FAL_KEY is configured and hosted NVIDIA video endpoints return 404/410.
+ */
+async function handoffKeyframeToFalI2V(
+  imageDataUri: string,
+  options?: {
+    prompt?: string;
+    signal?: AbortSignal;
+  }
+): Promise<{ videoUrl: string; model: string }> {
+  const falKey = process.env.FAL_KEY?.trim() || '';
+  if (falKey.length <= 5) {
+    throw new Error('FAL_KEY is not configured');
+  }
+
+  const model = process.env.FAL_I2V_MODEL?.trim() || 'fal-ai/minimax-video/image-to-video';
+  const cleanPrompt = (options?.prompt || 'Smooth cinematic camera motion, photorealistic scene').trim();
+
+  const submitRes = await fetchWithTimeout(
+    `https://queue.fal.run/${model}`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Key ${falKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        prompt: cleanPrompt,
+        image_url: imageDataUri,
+      }),
+    },
+    60_000,
+    'video',
+    options?.signal
+  );
+
+  if (!submitRes.ok) {
+    const errText = await submitRes.text();
+    throw new Error(`Fal.ai i2v returned HTTP ${submitRes.status}: ${extractUpstreamErrorDetail(errText)}`);
+  }
+
+  const submitted = (await submitRes.json()) as Record<string, any>;
+  const immediateUrl = submitted?.video?.url || submitted?.video_url || submitted?.url;
+  if (typeof immediateUrl === 'string' && immediateUrl.trim()) {
+    return { videoUrl: immediateUrl.trim(), model };
+  }
+
+  const requestId = String(submitted.request_id || submitted.id || '');
+  if (!requestId) {
+    throw new Error('Fal.ai i2v did not return a request_id');
+  }
+
+  const startTime = Date.now();
+  const timeoutMs = 180_000;
+  while (Date.now() - startTime < timeoutMs) {
+    if (options?.signal?.aborted) {
+      throw new NvidiaNimError('Video generation was canceled.', 499, 'CANCELED', 'video');
+    }
+    await new Promise((r) => setTimeout(r, 2500));
+    const statusRes = await fetchWithTimeout(
+      `https://queue.fal.run/${model}/requests/${requestId}/status`,
+      { headers: { Authorization: `Key ${falKey}` } },
+      30_000,
+      'video',
+      options?.signal
+    );
+    if (!statusRes.ok) continue;
+    const statusData = (await statusRes.json()) as Record<string, any>;
+    if (statusData.status === 'COMPLETED') {
+      const resultRes = await fetchWithTimeout(
+        `https://queue.fal.run/${model}/requests/${requestId}`,
+        { headers: { Authorization: `Key ${falKey}` } },
+        30_000,
+        'video',
+        options?.signal
+      );
+      const resultData = (await resultRes.json()) as Record<string, any>;
+      const url = resultData?.video?.url || resultData?.video_url || resultData?.url;
+      if (typeof url === 'string' && url.trim()) {
+        return { videoUrl: url.trim(), model };
+      }
+      throw new Error('Fal.ai i2v completed without returning a video URL');
+    }
+    if (statusData.status === 'FAILED') {
+      throw new Error(String(statusData.error || 'Fal.ai i2v failed'));
+    }
+  }
+
+  throw new Error('Fal.ai i2v timed out waiting for completion');
+}
+
+/**
+ * Resolves even output dimensions for local FFmpeg Ken Burns MP4 synthesis.
+ * Defaults to 1024x576 (16:9 576p matching FLUX.2-klein-4b native resolution).
+ */
+function resolveLocalMotionDimensions(options?: {
+  width?: number;
+  height?: number;
+  aspectRatio?: string;
+}): { width: number; height: number } {
+  const toEven = (n: number) => Math.max(256, Math.round(n / 2) * 2);
+
+  if (options?.width && options?.height) {
+    return { width: toEven(options.width), height: toEven(options.height) };
+  }
+
+  if (options?.aspectRatio === '9:16') {
+    return { width: 576, height: 1024 };
+  }
+  if (options?.aspectRatio === '1:1') {
+    return { width: 768, height: 768 };
+  }
+  return { width: 1024, height: 576 };
+}
+
+/**
+ * Decodes an image data URI or fetches an HTTP(S) image URL into a raw Buffer and file extension.
+ */
+async function resolveImageBuffer(
+  imageInput: string,
+  signal?: AbortSignal
+): Promise<{ buffer: Buffer; ext: string }> {
+  const trimmed = imageInput.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    const res = await fetchWithTimeout(trimmed, { method: 'GET' }, 30_000, 'video', signal);
+    if (!res.ok) {
+      throw new NvidiaNimError(
+        `Failed to fetch keyframe image for local motion synthesis (HTTP ${res.status}).`,
+        502,
+        'KEYFRAME_FETCH_FAILED',
+        'video'
+      );
+    }
+    const arrayBuf = await res.arrayBuffer();
+    const contentType = res.headers.get('content-type') || 'image/jpeg';
+    const ext = contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpg';
+    return { buffer: Buffer.from(arrayBuf), ext };
+  }
+
+  const cleanBase64 = stripDataUriPrefix(trimmed);
+  const mime = detectImageMimeType(cleanBase64);
+  const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
+  return { buffer: Buffer.from(cleanBase64, 'base64'), ext };
+}
+
+/**
+ * Synthesizes a smooth 4-second H.264 MP4 video locally on the server from a keyframe image
+ * using `ffmpeg` with a cinematic slow Ken Burns zoom/pan (`zoompan`) and `libx264 -pix_fmt yuv420p`.
+ *
+ * Returns a browser-playable `data:video/mp4;base64,...` URL so generation works end-to-end
+ * with only `NVIDIA_API_KEY`.
+ */
+export async function synthesizeLocalMotionVideo(
+  imageDataUri: string,
+  options?: {
+    width?: number;
+    height?: number;
+    aspectRatio?: string;
+    durationSec?: number;
+    fps?: number;
+    seed?: number;
+    signal?: AbortSignal;
+  }
+): Promise<{ videoUrl: string; mimeType: string; width: number; height: number; durationSec: number }> {
+  const { width, height } = resolveLocalMotionDimensions(options);
+  const durationSec = Math.max(2, Math.min(10, Math.round(options?.durationSec ?? 4)));
+  const fps = options?.fps ?? 25;
+  const totalFrames = durationSec * fps;
+
+  // Upscale working canvas 2x before zoompan so sub-pixel camera motion is silky-smooth with zero jitter
+  const workW = width * 2;
+  const workH = height * 2;
+
+  const variant = Math.abs(Math.floor(options?.seed ?? 0)) % 3;
+  // All expressions start/stay >= 1.04 zoom so horizontal/vertical pan stays strictly inside frame bounds
+  const zoomExpr =
+    variant === 2
+      ? `1.16-0.12*(on/${totalFrames})`
+      : `1.04+0.12*(on/${totalFrames})`;
+  const xExpr =
+    variant === 1
+      ? `iw/2-(iw/zoom/2)-(iw*0.03)*(on/${totalFrames}-0.5)`
+      : `iw/2-(iw/zoom/2)+(iw*0.03)*(on/${totalFrames}-0.5)`;
+  const yExpr =
+    variant === 2
+      ? `ih/2-(ih/zoom/2)-(ih*0.02)*(on/${totalFrames}-0.5)`
+      : `ih/2-(ih/zoom/2)+(ih*0.015)*(on/${totalFrames}-0.5)`;
+
+  const filterGraph = [
+    `scale=${workW}:${workH}:force_original_aspect_ratio=increase:out_range=tv`,
+    `crop=${workW}:${workH}`,
+    'setsar=1',
+    `zoompan=z='${zoomExpr}':x='${xExpr}':y='${yExpr}':d=${totalFrames}:s=${width}x${height}:fps=${fps}`,
+    'format=yuv420p',
+  ].join(',');
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cinegen-motion-'));
+  try {
+    const { buffer, ext } = await resolveImageBuffer(imageDataUri, options?.signal);
+    const inputPath = path.join(tmpDir, `keyframe.${ext}`);
+    const outputPath = path.join(tmpDir, 'output.mp4');
+
+    await fs.writeFile(inputPath, buffer);
+
+    const ffmpegArgs = [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-y',
+      '-i',
+      inputPath,
+      '-vf',
+      filterGraph,
+      '-t',
+      String(durationSec),
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      '-profile:v',
+      'main',
+      '-level',
+      '3.1',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '20',
+      '-movflags',
+      '+faststart',
+      outputPath,
+    ];
+
+    await new Promise<void>((resolve, reject) => {
+      if (options?.signal?.aborted) {
+        reject(new NvidiaNimError('Video generation was canceled.', 499, 'CANCELED', 'video'));
+        return;
+      }
+
+      const child = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'ignore', 'pipe'] });
+      let stderr = '';
+      let settled = false;
+
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (options?.signal) {
+          options.signal.removeEventListener('abort', onAbort);
+        }
+        if (err) reject(err);
+        else resolve();
+      };
+
+      const onAbort = () => {
+        child.kill('SIGKILL');
+        finish(new NvidiaNimError('Video generation was canceled.', 499, 'CANCELED', 'video'));
+      };
+
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        finish(
+          new NvidiaNimError(
+            'Local FFmpeg motion synthesis timed out after 60s.',
+            504,
+            'LOCAL_SYNTHESIS_TIMEOUT',
+            'video'
+          )
+        );
+      }, 60_000);
+
+      if (options?.signal) {
+        options.signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString();
+      });
+
+      child.on('error', (err) => {
+        finish(
+          new NvidiaNimError(
+            `Local FFmpeg motion synthesis failed to start (${err.message}). Ensure ffmpeg is installed on the server.`,
+            500,
+            'FFMPEG_UNAVAILABLE',
+            'video'
+          )
+        );
+      });
+
+      child.on('close', (code) => {
+        if (code === 0) {
+          finish();
+        } else {
+          finish(
+            new NvidiaNimError(
+              `Local FFmpeg motion synthesis exited with code ${code}: ${stderr.trim().slice(0, 300)}`,
+              500,
+              'FFMPEG_SYNTHESIS_FAILED',
+              'video'
+            )
+          );
+        }
+      });
+    });
+
+    const mp4Buffer = await fs.readFile(outputPath);
+    if (!mp4Buffer || mp4Buffer.length === 0) {
+      throw new NvidiaNimError(
+        'Local FFmpeg motion synthesis produced an empty MP4 file.',
+        500,
+        'FFMPEG_EMPTY_OUTPUT',
+        'video'
+      );
+    }
+
+    console.log(
+      `[NVIDIA NIM] Local FFmpeg Ken Burns synthesis succeeded (${width}x${height}, ${durationSec}s @ ${fps}fps, ${Math.round(
+        mp4Buffer.length / 1024
+      )} KB MP4).`
+    );
+
+    return {
+      videoUrl: `data:video/mp4;base64,${mp4Buffer.toString('base64')}`,
+      mimeType: 'video/mp4',
+      width,
+      height,
+      durationSec,
+    };
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
+ * 2B. Stage 3 Video Synthesis from Keyframe with Multi-Stage Automatic Fallback:
+ * 1. Tries configured hosted NVIDIA video models (`wan-ai/wan2.2-animate-2-14b`, then `nvidia/cosmos-1_0-diffusion-7b`).
+ * 2. If NVIDIA hosted video endpoints return HTTP 404 ("Function ... Not found for account") or 410:
+ *    - Hands off the FLUX keyframe to Replicate (`REPLICATE_API_TOKEN`) or Fal.ai (`FAL_KEY`) if configured.
+ *    - Otherwise synthesizes a 4-second cinematic Ken Burns MP4 locally using `ffmpeg`.
+ */
+export async function synthesizeVideoFromKeyframe(
+  imageDataUri: string,
+  options?: {
+    apiKey?: string;
+    prompt?: string;
+    keyframeModel?: string;
+    primaryModel?: string;
+    fallbackModels?: string[];
+    aspectRatio?: string;
+    width?: number;
+    height?: number;
+    cfgScale?: number;
+    seed?: number;
+    signal?: AbortSignal;
+    onProgress?: (update: {
+      progress: number;
+      message: string;
+      fallbackUsed?: boolean;
+      resolvedModel?: string;
+    }) => void;
+  }
+): Promise<NvidiaAnimatedVideoResult> {
+  const apiKey = requireNvidiaApiKey(options?.apiKey);
+  const cfg = getNvidiaConfig();
+  const candidates = getNvidiaVideoModelCandidates(
+    options?.primaryModel ?? cfg.videoModel,
+    options?.fallbackModels ?? cfg.videoFallbackModels
+  );
+  const keyframeModelLabel = options?.keyframeModel || cfg.imageModel;
+
+  const compressedImageUri = await compressKeyframeForSvd(imageDataUri);
+
+  const attemptErrors: string[] = [];
+  let sawNotFoundOrGone = false;
+  let lastError: NvidiaNimError | null = null;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const modelId = candidates[i];
+    const endpoint = `${cfg.genaiBaseUrl}/${modelId}`;
+
+    if (i > 0) {
+      options?.onProgress?.({
+        progress: 76,
+        message: `Trying secondary NVIDIA cloud video model (${modelId})...`,
+        fallbackUsed: true,
+        resolvedModel: modelId,
+      });
+    }
+
+    const payload = buildNvidiaVideoPayload(modelId, compressedImageUri, {
+      prompt: options?.prompt,
+      cfgScale: options?.cfgScale,
+      seed: options?.seed,
+    });
+
+    const response = await fetchWithTimeout(
+      endpoint,
+      {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      },
+      120_000,
+      'video',
+      options?.signal
+    );
+
+    if (response.ok) {
+      const data = (await response.json()) as Record<string, any>;
+      const videoUrl = extractNvidiaVideoUrl(data, modelId);
+      const renderNote = `NVIDIA Cloud Video (${modelId})`;
+      return {
+        videoUrl,
+        mimeType: 'video/mp4',
+        model: modelId,
+        renderMode: 'nvidia-cloud-video',
+        renderNote,
+        fallbackUsed: i > 0,
+        fallbackReason: i > 0 ? attemptErrors.join(' | ') : undefined,
+        metadata: {
+          renderMode: 'nvidia-cloud-video',
+          renderNote,
+          keyframeModel: keyframeModelLabel,
+          videoModel: modelId,
+          cloudFallbackUsed: i > 0,
+        },
+      };
+    }
+
+    const errText = await response.text();
+    const detail = extractUpstreamErrorDetail(errText);
+    lastError = buildNvidiaHttpError(response.status, errText, 'video', modelId);
+
+    // Surface authentication/cancellation errors immediately
+    if (response.status === 401 || response.status === 403) {
+      throw lastError;
+    }
+
+    if (response.status === 404 || response.status === 410) {
+      sawNotFoundOrGone = true;
+      attemptErrors.push(`${modelId} (HTTP ${response.status}${detail ? `: ${detail}` : ''})`);
+      const nextModel = candidates[i + 1];
+      console.warn(
+        `[NVIDIA NIM] Hosted video model "${modelId}" returned HTTP ${response.status}${
+          detail ? ` (${detail})` : ''
+        }.${nextModel ? ` Trying "${nextModel}" next...` : ' All hosted NVIDIA video candidates unavailable; triggering automatic fallback.'}`
+      );
+      continue;
+    }
+
+    // For 422/400/429/402 on a candidate, try next candidate if available before giving up
+    attemptErrors.push(`${modelId} (HTTP ${response.status}${detail ? `: ${detail}` : ''})`);
+    if (candidates[i + 1]) {
+      console.warn(
+        `[NVIDIA NIM] Hosted video model "${modelId}" returned HTTP ${response.status}${
+          detail ? ` (${detail})` : ''
+        }. Trying "${candidates[i + 1]}" next...`
+      );
+      continue;
+    }
+    break;
+  }
+
+  // If NVIDIA hosted video functions returned 404/410, trigger automatic fallback
+  if (sawNotFoundOrGone) {
+    const cloudReason = attemptErrors.join(' | ');
+    const hasReplicate = (process.env.REPLICATE_API_TOKEN?.trim() || '').length > 5;
+    const hasFal = (process.env.FAL_KEY?.trim() || '').length > 5;
+
+    // Fallback 1: External Replicate Image-to-Video handoff when REPLICATE_API_TOKEN is set
+    if (hasReplicate) {
+      try {
+        options?.onProgress?.({
+          progress: 82,
+          message: 'Hosted NVIDIA video unavailable (404) — handing off FLUX keyframe to Replicate image-to-video...',
+          fallbackUsed: true,
+          resolvedModel: process.env.REPLICATE_I2V_MODEL?.trim() || 'minimax/video-01',
+        });
+
+        const repResult = await handoffKeyframeToReplicateI2V(imageDataUri, {
+          prompt: options?.prompt,
+          aspectRatio: options?.aspectRatio,
+          signal: options?.signal,
+        });
+        const renderNote = `NVIDIA Keyframe (${keyframeModelLabel}) + Replicate Cloud Video (${repResult.model})`;
+        return {
+          videoUrl: repResult.videoUrl,
+          mimeType: 'video/mp4',
+          model: repResult.model,
+          renderMode: 'nvidia-keyframe-replicate-i2v',
+          renderNote,
+          fallbackUsed: true,
+          fallbackReason: cloudReason,
+          metadata: {
+            renderMode: 'nvidia-keyframe-replicate-i2v',
+            renderNote,
+            keyframeModel: keyframeModelLabel,
+            videoModel: repResult.model,
+            cloudFallbackUsed: true,
+          },
+        };
+      } catch (repErr: unknown) {
+        if (repErr instanceof NvidiaNimError && repErr.code === 'CANCELED') {
+          throw repErr;
+        }
+        console.warn('[NVIDIA NIM] Replicate i2v fallback failed, continuing to next fallback:', repErr);
+      }
+    }
+
+    // Fallback 2: External Fal.ai Image-to-Video handoff when FAL_KEY is set
+    if (hasFal) {
+      try {
+        options?.onProgress?.({
+          progress: 84,
+          message: 'Hosted NVIDIA video unavailable (404) — handing off FLUX keyframe to Fal.ai image-to-video...',
+          fallbackUsed: true,
+          resolvedModel: process.env.FAL_I2V_MODEL?.trim() || 'fal-ai/minimax-video/image-to-video',
+        });
+
+        const falResult = await handoffKeyframeToFalI2V(imageDataUri, {
+          prompt: options?.prompt,
+          signal: options?.signal,
+        });
+        const renderNote = `NVIDIA Keyframe (${keyframeModelLabel}) + Fal.ai Cloud Video (${falResult.model})`;
+        return {
+          videoUrl: falResult.videoUrl,
+          mimeType: 'video/mp4',
+          model: falResult.model,
+          renderMode: 'nvidia-keyframe-fal-i2v',
+          renderNote,
+          fallbackUsed: true,
+          fallbackReason: cloudReason,
+          metadata: {
+            renderMode: 'nvidia-keyframe-fal-i2v',
+            renderNote,
+            keyframeModel: keyframeModelLabel,
+            videoModel: falResult.model,
+            cloudFallbackUsed: true,
+          },
+        };
+      } catch (falErr: unknown) {
+        if (falErr instanceof NvidiaNimError && falErr.code === 'CANCELED') {
+          throw falErr;
+        }
+        console.warn('[NVIDIA NIM] Fal.ai i2v fallback failed, continuing to local motion synthesis:', falErr);
+      }
+    }
+
+    // Fallback 3: Local server-side FFmpeg Ken Burns motion synthesis from the FLUX.2-klein-4b keyframe
+    const resolvedLocalModel = `${keyframeModelLabel} + local-motion-synthesis`;
+    options?.onProgress?.({
+      progress: 86,
+      message: 'Synthesizing cinematic camera motion locally from NVIDIA FLUX keyframe...',
+      fallbackUsed: true,
+      resolvedModel: resolvedLocalModel,
+    });
+
+    const localVideo = await synthesizeLocalMotionVideo(imageDataUri, {
+      width: options?.width,
+      height: options?.height,
+      aspectRatio: options?.aspectRatio,
+      durationSec: 4,
+      fps: 25,
+      seed: options?.seed ?? 0,
+      signal: options?.signal,
+    });
+
+    const renderNote = 'NVIDIA Keyframe + Local Motion Synthesis';
+    return {
+      videoUrl: localVideo.videoUrl,
+      mimeType: localVideo.mimeType,
+      model: resolvedLocalModel,
+      renderMode: 'nvidia-keyframe-local-motion',
+      renderNote,
+      fallbackUsed: true,
+      fallbackReason: cloudReason,
+      metadata: {
+        renderMode: 'nvidia-keyframe-local-motion',
+        renderNote,
+        keyframeModel: keyframeModelLabel,
+        videoModel: 'local-ffmpeg-ken-burns',
+        cloudFallbackUsed: true,
+      },
+    };
+  }
+
+  throw (
+    lastError ||
+    new NvidiaNimError(
+      `NVIDIA video synthesis failed across all candidates (${attemptErrors.join(' | ') || candidates.join(', ')}).`,
+      502,
+      'UPSTREAM_ERROR',
+      'video'
+    )
+  );
+}
+
+/**
+ * Backward-compatible alias for Stage 3 video synthesis from a keyframe image.
+ */
+export async function animateKeyframeWithSvd(
+  imageDataUri: string,
+  options?: {
+    apiKey?: string;
+    prompt?: string;
+    keyframeModel?: string;
+    cfgScale?: number;
+    seed?: number;
+    signal?: AbortSignal;
+  }
+): Promise<NvidiaAnimatedVideoResult> {
+  return synthesizeVideoFromKeyframe(imageDataUri, options);
 }
 
 /**
  * Full Text-to-Video Pipeline via NVIDIA NIM:
- * (Optional) Nemotron prompt enhancement -> Active keyframe model -> Stable Video Diffusion clip.
+ * (Optional) Nemotron prompt enhancement -> Active keyframe model -> Hosted NVIDIA Video (with Replicate/Fal/FFmpeg fallback).
  */
 export async function generateVideoWithNvidiaNim(
   params: NvidiaVideoPipelineParams
@@ -1153,32 +1976,56 @@ export async function generateVideoWithNvidiaNim(
     signal: params.signal,
   });
 
-  // Step B: Animate keyframe with Stable Video Diffusion
+  // Step B: Synthesize video from keyframe (NVIDIA Cloud Video -> Replicate/Fal i2v -> Local FFmpeg Motion)
   params.onProgress?.({
     progress: 70,
-    message: `Animating keyframe with ${cfg.videoModel}...`,
+    message: `Synthesizing video motion with ${cfg.videoModel}...`,
     enhancedPrompt,
   });
 
-  const animated = await animateKeyframeWithSvd(keyframe.dataUri, {
+  const animated = await synthesizeVideoFromKeyframe(keyframe.dataUri, {
     apiKey,
+    prompt: activePrompt,
+    keyframeModel: keyframe.model || cfg.imageModel,
+    primaryModel: cfg.videoModel,
+    fallbackModels: cfg.videoFallbackModels,
+    aspectRatio: params.aspectRatio,
+    width: params.width,
+    height: params.height,
     cfgScale: params.svdCfgScale ?? 2.5,
     seed: params.seed ?? 0,
     signal: params.signal,
+    onProgress: (update) => {
+      params.onProgress?.({
+        progress: update.progress,
+        message: update.message,
+        enhancedPrompt,
+        fallbackUsed: update.fallbackUsed,
+        resolvedModel: update.resolvedModel,
+      });
+    },
   });
 
   params.onProgress?.({
     progress: 100,
-    message: 'NVIDIA NIM video rendering complete!',
+    message: `Video ready (${animated.renderNote}).`,
     enhancedPrompt,
+    fallbackUsed: animated.fallbackUsed,
+    resolvedModel: animated.model,
   });
 
   return {
     provider: 'nvidia',
     model: cfg.videoModel,
+    resolvedModel: animated.model,
     prompt: originalPrompt,
     enhancedPrompt,
     videoUrl: animated.videoUrl,
     thumbnailUrl: keyframe.dataUri,
+    renderMode: animated.renderMode,
+    renderNote: animated.renderNote,
+    fallbackUsed: animated.fallbackUsed,
+    fallbackReason: animated.fallbackReason,
+    metadata: animated.metadata,
   };
 }

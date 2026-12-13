@@ -72,7 +72,7 @@ export const ChatInterface: React.FC = () => {
   const [activeDuration, setActiveDuration] = useState<number>(360);
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [showDirectorTools, setShowDirectorTools] = useState<boolean>(true);
-  const [selectedModel, setSelectedModel] = useState<string>('stabilityai/stable-video-diffusion');
+  const [selectedModel, setSelectedModel] = useState<string>('wan-ai/wan2.2-animate-2-14b');
   const [models, setModels] = useState<VideoModelInfo[]>([]);
   const [providerStatus, setProviderStatus] = useState<ProvidersResponse | null>(null);
   const [hasNvidia, setHasNvidia] = useState<boolean>(false);
@@ -365,7 +365,7 @@ export const ChatInterface: React.FC = () => {
     const useDirectorForRun = Boolean(enhanceWithNemotron && hasNvidia);
     const hasKeyframeStep =
       selectedModelInfo?.pipeline === 'text-to-video' ||
-      selectedModel.includes('stable-video-diffusion');
+      selectedModel.includes('wan2.2-animate');
     const initialStage: PipelineStageKey = useDirectorForRun
       ? 'enhancing'
       : hasKeyframeStep
@@ -409,6 +409,7 @@ export const ChatInterface: React.FC = () => {
       let enhancedPromptText: string | undefined;
       let resolvedModelUsed: string = selectedModel;
       let fallbackUsed = false;
+      let renderNoteText: string | undefined;
 
       try {
         const initTask = await VideoApiService.generateVideo({
@@ -530,6 +531,9 @@ export const ChatInterface: React.FC = () => {
         if (completedTask && completedTask.fallbackUsed) {
           fallbackUsed = true;
         }
+        if (completedTask && (completedTask.renderNote || completedTask.metadata?.renderNote)) {
+          renderNoteText = completedTask.renderNote || completedTask.metadata?.renderNote;
+        }
       } catch (apiErr) {
         if (isSelectedModelNvidia) {
           throw apiErr;
@@ -553,18 +557,20 @@ export const ChatInterface: React.FC = () => {
       setMessages((prev) =>
         prev.map((m) => {
           if (m.id === agentMsgId) {
-            const fallbackNote = fallbackUsed
-              ? `\n\n⚡ **Graceful Fallback Active:** Cosmos quota limit reached — automatically rendered via **${resolvedModelUsed}**.`
+            const statusNote = renderNoteText
+              ? `\n\n_${renderNoteText}_`
+              : fallbackUsed
+              ? `\n\n_Auto-fallback rendered via ${resolvedModelUsed}._`
               : '';
             return {
               ...m,
               isGenerating: false,
               enhancedPrompt: enhancedPromptText,
               project: generatedProject,
-              text: `🎬 Here is your generated video: **${generatedProject.title}**!\n\nSynthesized with **${resolvedModelUsed}** into a high-definition .MP4 stream with synchronized voice narration. You can play the video, scrub the timeline, customize narrator voice, or download the master video below.${fallbackNote}`,
+              text: `🎬 Here is your generated video: **${generatedProject.title}**!\n\nSynthesized with **${resolvedModelUsed}** into a high-definition .MP4 stream with synchronized voice narration. You can play the video, scrub the timeline, customize narrator voice, or download the master video below.${statusNote}`,
               actions: [
                 ...(enhancedPromptText ? ['Enhanced prompt with AI Prompt Director (Nemotron 3.5)'] : []),
-                ...(fallbackUsed ? [`Auto-fallback from Cosmos to ${resolvedModelUsed}`] : []),
+                ...(renderNoteText ? [renderNoteText] : fallbackUsed ? [`Auto-fallback rendered via ${resolvedModelUsed}`] : []),
                 `Rendered MP4 video with ${resolvedModelUsed}`,
                 'Synchronized voiceover audio narration',
                 'Mastered audio score and subtitles',
@@ -908,8 +914,7 @@ export const ChatInterface: React.FC = () => {
                       </>
                     ) : (
                       <>
-                        <option value="stabilityai/stable-video-diffusion">NVIDIA Director + FLUX.1 + SVD</option>
-                        <option value="wan-ai/wan2.2-animate-2-14b">NVIDIA Wan 2.2 Animate (14B)</option>
+                        <option value="wan-ai/wan2.2-animate-2-14b">NVIDIA Director + FLUX + Wan 2.2</option>
                         <option value="nvidia/cosmos-1_0-diffusion-7b">NVIDIA Cosmos 1.0 World Model</option>
                         <option value="minimax/video-01">MiniMax Video-01</option>
                         <option value="luma/ray">Luma Dream Machine</option>

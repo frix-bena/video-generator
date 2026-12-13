@@ -11,6 +11,7 @@ import {
   getSampleVideoForPrompt,
   videoAgent,
 } from './services/videoAgent.ts';
+import type { VideoRenderMetadata, VideoRenderMode } from './nvidiaNimService.ts';
 
 dotenv.config();
 
@@ -33,6 +34,9 @@ export interface VideoGenerationTask {
   thumbnailUrl?: string;
   fallbackUsed?: boolean;
   fallbackReason?: string;
+  renderMode?: VideoRenderMode;
+  renderNote?: string;
+  metadata?: VideoRenderMetadata;
   error?: string;
   createdAt: number;
   updatedAt: number;
@@ -222,6 +226,12 @@ export const createApiRouter = (): Router => {
             if (update.resolvedModel) {
               task.resolvedModel = update.resolvedModel;
             }
+            if (update.renderMode) {
+              task.renderMode = update.renderMode;
+            }
+            if (update.renderNote) {
+              task.renderNote = update.renderNote;
+            }
             task.updatedAt = Date.now();
             tasksStore.set(taskId, task);
           },
@@ -247,6 +257,9 @@ export const createApiRouter = (): Router => {
           task.enhancedPrompt = result.enhancedPrompt;
           task.fallbackUsed = result.fallbackUsed;
           task.fallbackReason = result.fallbackReason;
+          task.renderMode = result.renderMode;
+          task.renderNote = result.renderNote;
+          task.metadata = result.metadata;
           if (result.status === 'completed') {
             task.completedAt = Date.now();
           }
@@ -271,6 +284,9 @@ export const createApiRouter = (): Router => {
             enhancedPrompt: task.enhancedPrompt,
             fallbackUsed: task.fallbackUsed,
             fallbackReason: task.fallbackReason,
+            renderMode: task.renderMode,
+            renderNote: task.renderNote,
+            metadata: task.metadata,
             duration: task.durationSec,
           });
         } catch (agentErr: unknown) {
@@ -322,6 +338,9 @@ export const createApiRouter = (): Router => {
             task.enhancedPrompt = result.enhancedPrompt;
             task.fallbackUsed = result.fallbackUsed;
             task.fallbackReason = result.fallbackReason;
+            task.renderMode = result.renderMode;
+            task.renderNote = result.renderNote;
+            task.metadata = result.metadata;
             task.completedAt = Date.now();
             task.updatedAt = Date.now();
             tasksStore.set(taskId, task);
@@ -460,6 +479,9 @@ export const createApiRouter = (): Router => {
           enhancedPrompt: task.enhancedPrompt,
           fallbackUsed: task.fallbackUsed,
           fallbackReason: task.fallbackReason,
+          renderMode: task.renderMode,
+          renderNote: task.renderNote,
+          metadata: task.metadata,
           error: task.error,
           completedAt: task.completedAt,
         });
@@ -483,6 +505,9 @@ export const createApiRouter = (): Router => {
           prompt: task.prompt,
           enhancedPrompt: task.enhancedPrompt,
           fallbackUsed: task.fallbackUsed,
+          renderMode: task.renderMode,
+          renderNote: task.renderNote,
+          metadata: task.metadata,
           elapsedSec: Math.round(elapsedSec),
         });
       }
