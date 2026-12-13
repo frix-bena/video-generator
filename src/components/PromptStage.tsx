@@ -54,7 +54,7 @@ export const PromptStage: React.FC<PromptStageProps> = ({ onGenerate, isLoading 
   const [is3DModeActive, setIs3DModeActive] = useState<boolean>(true);
   const [selectedStyleTag, setSelectedStyleTag] = useState<string | null>('cinematic');
   const [isEnhancing, setIsEnhancing] = useState<boolean>(false);
-  const [selectedModel, setSelectedModel] = useState<string>('minimax/video-01');
+  const [selectedModel, setSelectedModel] = useState<string>('stabilityai/stable-video-diffusion');
   const [models, setModels] = useState<VideoModelInfo[]>([]);
   const [hasNvidia, setHasNvidia] = useState<boolean>(false);
   const [hasReplicate, setHasReplicate] = useState<boolean>(false);
@@ -62,19 +62,24 @@ export const PromptStage: React.FC<PromptStageProps> = ({ onGenerate, isLoading 
   const [hasFal, setHasFal] = useState<boolean>(false);
   const [enhanceWithNemotron, setEnhanceWithNemotron] = useState<boolean>(true);
 
-  // Load available models and API status
+  // Load available providers & models from GET /api/providers
   useEffect(() => {
-    VideoApiService.getModels().then((data) => {
+    VideoApiService.getProviders().then((data) => {
       if (data.models && data.models.length > 0) {
         setModels(data.models);
         setSelectedModel(data.defaultModel || data.models[0].id);
       }
       setHasNvidia(Boolean(data.hasNvidiaKey));
-      setHasReplicate(data.hasReplicateToken);
+      setHasReplicate(Boolean(data.hasReplicateToken));
       setHasMiniMax(Boolean(data.hasMiniMaxKey));
-      setHasFal(data.hasFalKey);
+      setHasFal(Boolean(data.hasFalKey));
+      if (typeof data.enablePromptDirector === 'boolean') {
+        setEnhanceWithNemotron(data.enablePromptDirector);
+      }
     });
   }, []);
+
+  const selectedModelInfo = models.find((m) => m.id === selectedModel);
 
   const handleGenerateDirectAiVideo = () => {
     if (!promptText.trim() || isLoading) return;
@@ -86,7 +91,7 @@ export const PromptStage: React.FC<PromptStageProps> = ({ onGenerate, isLoading 
       is3D: is3DModeActive,
       model: selectedModel,
       generateDirectAiVideo: true,
-      enhancePrompt: selectedModel.startsWith('nvidia/') ? enhanceWithNemotron : false,
+      enhancePrompt: hasNvidia ? enhanceWithNemotron : false,
     });
   };
 
@@ -200,7 +205,7 @@ export const PromptStage: React.FC<PromptStageProps> = ({ onGenerate, isLoading 
                 <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-black/60 border border-pink-500/20 text-[11px] font-mono">
                   <span className={`h-2 w-2 rounded-full ${hasNvidia || hasReplicate || hasMiniMax || hasFal ? 'bg-emerald-400 animate-pulse' : 'bg-pink-400'}`} />
                   <span className="text-slate-300">
-                    {selectedModel.startsWith('nvidia/') && hasNvidia
+                    {selectedModelInfo?.provider === 'nvidia' && hasNvidia
                       ? 'NVIDIA NIM Live'
                       : hasReplicate
                       ? 'Replicate Live'
@@ -282,41 +287,68 @@ export const PromptStage: React.FC<PromptStageProps> = ({ onGenerate, isLoading 
                   className="rounded-xl bg-slate-900 border border-pink-500/30 px-3 py-1.5 text-xs font-semibold text-white focus:outline-none focus:border-pink-500 cursor-pointer shadow-sm"
                 >
                   {models.length > 0 ? (
-                    models.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name} ({m.badge})
-                      </option>
-                    ))
+                    <>
+                      <optgroup label="NVIDIA NIM Pipelines">
+                        {models
+                          .filter((m) => m.provider === 'nvidia')
+                          .map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.name} ({m.isAvailable ? m.badge : 'Set NVIDIA_API_KEY'})
+                            </option>
+                          ))}
+                      </optgroup>
+                      <optgroup label="External & Standalone Providers">
+                        {models
+                          .filter((m) => m.provider !== 'nvidia')
+                          .map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.name} ({m.isAvailable ? m.badge : `${m.badge} • Key Needed`})
+                            </option>
+                          ))}
+                      </optgroup>
+                    </>
                   ) : (
                     <>
-                      <option value="nvidia/stable-video-diffusion">NVIDIA NIM (FLUX.1 + Stable Video Diffusion)</option>
-                      <option value="minimax/video-01">Minimax Video-01 (Replicate)</option>
+                      <option value="stabilityai/stable-video-diffusion">NVIDIA Director + FLUX.1 + SVD</option>
+                      <option value="wan-ai/wan2.2-animate-2-14b">NVIDIA Wan 2.2 Animate (14B)</option>
+                      <option value="nvidia/cosmos-1_0-diffusion-7b">NVIDIA Cosmos 1.0 World Model</option>
+                      <option value="minimax/video-01">MiniMax Video-01 (Replicate)</option>
                       <option value="luma/ray">Luma Dream Machine (Ray)</option>
                       <option value="fal-ai/minimax-video">Fal.ai Minimax Video</option>
-                      <option value="fal-ai/luma-dream-machine">Fal.ai Luma Dream Machine</option>
                       <option value="runway/gen-3">Runway Gen-3 Alpha</option>
                     </>
                   )}
                 </select>
 
-                {(selectedModel.startsWith('nvidia/') || hasNvidia) && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEnhanceWithNemotron((prev) => !prev);
-                      audioEngine.playSFX('click');
-                    }}
-                    className={`flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold border transition-all cursor-pointer ${
-                      enhanceWithNemotron
-                        ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
-                        : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={enhanceWithNemotron}
+                  onClick={() => {
+                    setEnhanceWithNemotron((prev) => !prev);
+                    audioEngine.playSFX('click');
+                  }}
+                  className={`flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-xs font-semibold border transition-all cursor-pointer ${
+                    enhanceWithNemotron && hasNvidia
+                      ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                      : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+                  }`}
+                  title="Toggle AI Prompt Director (Nemotron 3.5) to rewrite prompts into detailed cinematic shot descriptions"
+                >
+                  <Wand2 className="h-3.5 w-3.5" />
+                  <span>AI Prompt Director (Nemotron 3.5)</span>
+                  <span
+                    className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                      enhanceWithNemotron && hasNvidia ? 'bg-emerald-500' : 'bg-slate-700'
                     }`}
-                    title="Expand prompt with NVIDIA Nemotron 3.5 Lightning before generating keyframe"
                   >
-                    <Wand2 className="h-3 w-3" />
-                    <span>Enhance Prompt with Nemotron ({enhanceWithNemotron ? 'ON' : 'OFF'})</span>
-                  </button>
-                )}
+                    <span
+                      className={`inline-block h-3 w-3 transform rounded-full bg-white shadow transition-transform ${
+                        enhanceWithNemotron && hasNvidia ? 'translate-x-3.5' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </span>
+                </button>
               </div>
 
               {/* Aspect Ratio Selector */}

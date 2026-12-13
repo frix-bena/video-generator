@@ -10,8 +10,8 @@ function expressApiPlugin(): Plugin {
     configureServer(server) {
       const apiApp = express();
       apiApp.use(cors());
-      apiApp.use(express.json());
-      apiApp.use(express.urlencoded({ extended: true }));
+      apiApp.use(express.json({ limit: '15mb' }));
+      apiApp.use(express.urlencoded({ extended: true, limit: '15mb' }));
       apiApp.use(createApiRouter());
 
       server.middlewares.use((req, res, next) => {

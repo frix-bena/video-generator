@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import { createApiRouter } from './apiRouter.ts';
+import { videoAgent } from './services/videoAgent.ts';
 
 dotenv.config();
 
@@ -9,7 +10,7 @@ const app = express();
 const PORT = process.env.PORT || 3001;
 
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '15mb' }));
 
 // Mount API router at /api
 app.use('/api', createApiRouter());
@@ -24,11 +25,14 @@ app.get('/health', (_req, res) => {
 });
 
 app.listen(PORT, () => {
+  const status = videoAgent.getProviderStatus();
+  const cfg = videoAgent.getConfig();
   console.log(`[Cinegen Backend] Server running on http://localhost:${PORT}`);
-  console.log(`[Cinegen Backend] API available at http://localhost:${PORT}/api/generate-video`);
-  console.log(`[Cinegen Backend] NVIDIA NIM Key Configured: ${Boolean(process.env.NVIDIA_API_KEY)}`);
-  console.log(`[Cinegen Backend] NVIDIA Base URL: ${process.env.NVIDIA_BASE_URL || 'https://integrate.api.nvidia.com/v1'}`);
-  console.log(`[Cinegen Backend] Replicate Token Configured: ${Boolean(process.env.REPLICATE_API_TOKEN)}`);
-  console.log(`[Cinegen Backend] MiniMax Key Configured: ${Boolean(process.env.MINIMAX_API_KEY)}`);
-  console.log(`[Cinegen Backend] Fal.ai Key Configured: ${Boolean(process.env.FAL_KEY)}`);
+  console.log(`[Cinegen Backend] Provider status: http://localhost:${PORT}/api/providers`);
+  console.log(`[Cinegen Backend] NVIDIA NIM Active: ${status.hasNvidiaKey}`);
+  console.log(`[Cinegen Backend] NVIDIA Integrate URL: ${cfg.nvidiaIntegrateBaseUrl}`);
+  console.log(`[Cinegen Backend] NVIDIA GenAI URL: ${cfg.nvidiaGenaiBaseUrl}`);
+  console.log(`[Cinegen Backend] Default Provider/Model: ${cfg.defaultProvider} / ${cfg.defaultVideoModel}`);
+  console.log(`[Cinegen Backend] AI Prompt Director (${cfg.nvidiaDirectorModel}): ${cfg.enablePromptDirector}`);
+  console.log(`[Cinegen Backend] Replicate Active: ${status.hasReplicateToken} | MiniMax Active: ${status.hasMiniMaxKey} | Fal.ai Active: ${status.hasFalKey}`);
 });

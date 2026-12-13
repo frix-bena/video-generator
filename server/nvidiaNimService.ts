@@ -8,10 +8,17 @@
  */
 
 export const DEFAULT_NVIDIA_BASE_URL = 'https://integrate.api.nvidia.com/v1';
-export const NVIDIA_NEMOTRON_MODEL = 'nvidia/nemotron-3.5-lightning-30b-a3b';
-export const NVIDIA_FLUX_ENDPOINT = 'https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-dev';
-export const NVIDIA_SVD_ENDPOINT = 'https://ai.api.nvidia.com/v1/genai/stabilityai/stable-video-diffusion';
-export const NVIDIA_VIDEO_MODEL_ID = 'nvidia/stable-video-diffusion';
+export const DEFAULT_NVIDIA_GENAI_BASE_URL = 'https://ai.api.nvidia.com/v1/genai';
+export const NVIDIA_NEMOTRON_MODEL =
+  process.env.NVIDIA_DIRECTOR_MODEL?.trim() || 'nvidia/nemotron-3.5-lightning-30b-a3b';
+export const NVIDIA_FLUX_ENDPOINT = `${(
+  process.env.NVIDIA_GENAI_BASE_URL?.trim() || DEFAULT_NVIDIA_GENAI_BASE_URL
+).replace(/\/+$/, '')}/${process.env.NVIDIA_IMAGE_MODEL?.trim() || 'black-forest-labs/flux.1-dev'}`;
+export const NVIDIA_SVD_ENDPOINT = `${(
+  process.env.NVIDIA_GENAI_BASE_URL?.trim() || DEFAULT_NVIDIA_GENAI_BASE_URL
+).replace(/\/+$/, '')}/${process.env.NVIDIA_VIDEO_MODEL?.trim() || 'stabilityai/stable-video-diffusion'}`;
+export const NVIDIA_VIDEO_MODEL_ID =
+  process.env.NVIDIA_VIDEO_MODEL?.trim() || 'stabilityai/stable-video-diffusion';
 
 export type NvidiaStage = 'config' | 'prompt_enhance' | 'keyframe' | 'video';
 
@@ -72,7 +79,10 @@ export class NvidiaNimError extends Error {
  */
 export function getNvidiaConfig(): NvidiaNimConfig {
   const apiKey = process.env.NVIDIA_API_KEY?.trim() || '';
-  const rawBaseUrl = process.env.NVIDIA_BASE_URL?.trim() || DEFAULT_NVIDIA_BASE_URL;
+  const rawBaseUrl =
+    process.env.NVIDIA_INTEGRATE_BASE_URL?.trim() ||
+    process.env.NVIDIA_BASE_URL?.trim() ||
+    DEFAULT_NVIDIA_BASE_URL;
   const baseUrl = rawBaseUrl.replace(/\/+$/, '');
   return { apiKey, baseUrl };
 }

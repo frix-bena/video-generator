@@ -34,6 +34,8 @@ export const GenerationStage: React.FC<GenerationStageProps> = ({
   const [statusMessage, setStatusMessage] = useState<string>(
     project.statusMessage || 'Generating realistic video frames...'
   );
+  const [activeStageLabel, setActiveStageLabel] = useState<string>('Generating video...');
+  const [enhancedPrompt, setEnhancedPrompt] = useState<string | undefined>(undefined);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [estimatedRemainingSec, setEstimatedRemainingSec] = useState<number>(35);
   const [isCompleted, setIsCompleted] = useState<boolean>(Boolean(project.videoUrl));
@@ -60,6 +62,12 @@ export const GenerationStage: React.FC<GenerationStageProps> = ({
           taskId,
           (statusUpdate: VideoTaskResponse) => {
             setProgressPct(statusUpdate.progress);
+            if (statusUpdate.stageLabel) {
+              setActiveStageLabel(statusUpdate.stageLabel);
+            }
+            if (statusUpdate.enhancedPrompt) {
+              setEnhancedPrompt(statusUpdate.enhancedPrompt);
+            }
             if (statusUpdate.message) {
               setStatusMessage(statusUpdate.message);
               setLogs((prev) => {
@@ -165,7 +173,7 @@ export const GenerationStage: React.FC<GenerationStageProps> = ({
                   ? 'High-Fidelity Master Video Synthesized!' 
                   : generationError 
                   ? 'Rendering Issue Encountered' 
-                  : 'Generating realistic video frames...'}
+                  : activeStageLabel}
               </h2>
               <span className={`rounded-full px-2.5 py-0.5 text-[10px] font-mono font-bold border ${
                 isCompleted 
@@ -184,6 +192,11 @@ export const GenerationStage: React.FC<GenerationStageProps> = ({
                 </span>
               )}
             </p>
+            {enhancedPrompt && (
+              <p className="text-xs text-emerald-300/90 mt-1.5 max-w-2xl">
+                <span className="font-semibold text-emerald-400">Nemotron 3.5 Director:</span> “{enhancedPrompt}”
+              </p>
+            )}
           </div>
         </div>
 

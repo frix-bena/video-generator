@@ -15,14 +15,33 @@ import {
   SlidersHorizontal,
   X,
   Cpu,
-  Wand2
+  Wand2,
+  CheckCircle2,
+  ImagePlus,
+  ChevronRight
 } from 'lucide-react';
 import { Project, AspectRatio, CameraTrajectory } from '../types/cinegen';
 import { VOICES_LIBRARY } from '../data/voices';
 import { AiGeneratorService, GenerationProgress } from '../services/aiGeneratorService';
-import { VideoApiService, VideoModelInfo, VideoTaskResponse } from '../services/videoApiService';
+import {
+  PipelineStageKey,
+  ProvidersResponse,
+  VideoApiService,
+  VideoModelInfo,
+  VideoTaskResponse,
+} from '../services/videoApiService';
 import { audioEngine } from '../services/audioEngine';
 import { ChatVideoCard } from './ChatVideoCard';
+
+export interface ActivePipelineState {
+  stage: PipelineStageKey;
+  stageLabel: string;
+  enhancedPrompt?: string;
+  useDirector: boolean;
+  hasKeyframeStep: boolean;
+  fallbackUsed?: boolean;
+  resolvedModel?: string;
+}
 
 export interface ChatMessageItem {
   id: string;
@@ -32,6 +51,8 @@ export interface ChatMessageItem {
   project?: Project;
   isGenerating?: boolean;
   generationProgress?: GenerationProgress;
+  pipelineState?: ActivePipelineState;
+  enhancedPrompt?: string;
   actions?: string[];
 }
 
@@ -51,32 +72,62 @@ export const ChatInterface: React.FC = () => {
   const [activeDuration, setActiveDuration] = useState<number>(360);
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [showDirectorTools, setShowDirectorTools] = useState<boolean>(true);
-  const [selectedModel, setSelectedModel] = useState<string>('minimax/video-01');
+  const [selectedModel, setSelectedModel] = useState<string>('stabilityai/stable-video-diffusion');
   const [models, setModels] = useState<VideoModelInfo[]>([]);
+  const [providerStatus, setProviderStatus] = useState<ProvidersResponse | null>(null);
   const [hasNvidia, setHasNvidia] = useState<boolean>(false);
   const [hasReplicate, setHasReplicate] = useState<boolean>(false);
   const [hasMiniMax, setHasMiniMax] = useState<boolean>(false);
   const [hasFal, setHasFal] = useState<boolean>(false);
   const [enhanceWithNemotron, setEnhanceWithNemotron] = useState<boolean>(true);
+  const [referenceImage, setReferenceImage] = useState<string | null>(null);
+  const [referenceImageName, setReferenceImageName] = useState<string>('');
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const refImageInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Load available models and backend API status
+  // Load available providers & models from GET /api/providers
   useEffect(() => {
-    VideoApiService.getModels().then((data) => {
+    VideoApiService.getProviders().then((data) => {
+      setProviderStatus(data);
       if (data.models && data.models.length > 0) {
         setModels(data.models);
         setSelectedModel(data.defaultModel || data.models[0].id);
       }
       setHasNvidia(Boolean(data.hasNvidiaKey));
-      setHasReplicate(data.hasReplicateToken);
+      setHasReplicate(Boolean(data.hasReplicateToken));
       setHasMiniMax(Boolean(data.hasMiniMaxKey));
-      setHasFal(data.hasFalKey);
+      setHasFal(Boolean(data.hasFalKey));
+      if (typeof data.enablePromptDirector === 'boolean') {
+        setEnhanceWithNemotron(data.enablePromptDirector);
+      }
     }).catch((err) => {
-      console.warn('Failed to load video models:', err);
+      console.warn('Failed to load video providers:', err);
     });
   }, []);
+
+  const selectedModelInfo = models.find((m) => m.id === selectedModel);
+  const isSelectedModelNvidia =
+    selectedModelInfo?.provider === 'nvidia' ||
+    selectedModel.startsWith('nvidia/') ||
+    selectedModel.includes('stable-video-diffusion') ||
+    selectedModel.includes('wan2.2-animate') ||
+    selectedModel.includes('cosmos-1_0');
+
+  const handleReferenceImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setReferenceImage(reader.result);
+        setReferenceImageName(file.name);
+        audioEngine.playSFX('click');
+      }
+    };
+    reader.readAsDataURL(file);
+  };
 
   // Auto-scroll to latest message
   useEffect(() => {
@@ -307,9 +358,25 @@ export const ChatInterface: React.FC = () => {
       return;
     }
 
-    // 2. Full AI Video Generation Pipeline (Backend API + Client Polling + HTML5 Video)
+    // 2. Full AI Video Generation Pipeline (Unified Multi-Model Video Agent + Client Polling)
     setIsGenerating(true);
     const agentMsgId = `agent-gen-${Date.now()}`;
+    const selectedLabel = selectedModelInfo?.name || selectedModel;
+    const useDirectorForRun = Boolean(enhanceWithNemotron && hasNvidia);
+    const hasKeyframeStep =
+      selectedModelInfo?.pipeline === 'text-to-video' ||
+      selectedModel.includes('stable-video-diffusion');
+    const initialStage: PipelineStageKey = useDirectorForRun
+      ? 'enhancing'
+      : hasKeyframeStep
+      ? 'keyframe'
+      : 'video';
+    const initialStageLabel =
+      initialStage === 'enhancing'
+        ? 'Enhancing prompt...'
+        : initialStage === 'keyframe'
+        ? 'Rendering keyframe...'
+        : 'Generating video...';
 
     // Add initial placeholder generating message
     setMessages((prev) => [
@@ -317,13 +384,20 @@ export const ChatInterface: React.FC = () => {
       {
         id: agentMsgId,
         sender: 'agent',
-        text: `Synthesizing AI video for: "${text}" using ${selectedModel}...`,
+        text: `Synthesizing AI video for: "${text}" using ${selectedLabel}...`,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         isGenerating: true,
         generationProgress: {
           stage: 'generating',
           percent: 10,
-          message: 'Generating realistic video frames...',
+          message: initialStageLabel,
+        },
+        pipelineState: {
+          stage: initialStage,
+          stageLabel: initialStageLabel,
+          useDirector: useDirectorForRun,
+          hasKeyframeStep,
+          resolvedModel: selectedModel,
         },
       },
     ]);
@@ -333,19 +407,50 @@ export const ChatInterface: React.FC = () => {
       let remoteVideoUrl: string | undefined;
       let remoteThumbnailUrl: string | undefined;
       let enhancedPromptText: string | undefined;
-      const isNvidiaSelected =
-        selectedModel.startsWith('nvidia/') ||
-        (hasNvidia && !hasReplicate && !hasMiniMax && !hasFal && selectedModel !== 'simulation/cinegen-diffusion');
+      let resolvedModelUsed: string = selectedModel;
+      let fallbackUsed = false;
 
       try {
         const initTask = await VideoApiService.generateVideo({
           prompt: text,
           model: selectedModel,
+          provider: selectedModelInfo?.provider,
           aspectRatio: activeAspectRatio,
           duration: 6,
           waitForCompletion: false,
-          enhancePrompt: isNvidiaSelected ? enhanceWithNemotron : false,
+          enhancePrompt: useDirectorForRun,
+          referenceImage: selectedModelInfo?.supportsReferenceImage && referenceImage ? referenceImage : undefined,
         });
+
+        // Update immediately with initial stage & any prompt enhancement from sync external handoff
+        if (initTask.enhancedPrompt) {
+          enhancedPromptText = initTask.enhancedPrompt;
+        }
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (m.id === agentMsgId) {
+              return {
+                ...m,
+                enhancedPrompt: initTask.enhancedPrompt || m.enhancedPrompt,
+                generationProgress: {
+                  stage: initTask.progress >= 90 ? 'done' : 'generating',
+                  percent: initTask.progress,
+                  message: initTask.message || initialStageLabel,
+                },
+                pipelineState: {
+                  stage: initTask.stage || initialStage,
+                  stageLabel: initTask.stageLabel || initialStageLabel,
+                  enhancedPrompt: initTask.enhancedPrompt || m.pipelineState?.enhancedPrompt,
+                  useDirector: useDirectorForRun,
+                  hasKeyframeStep: hasKeyframeStep || Boolean(initTask.fallbackUsed),
+                  fallbackUsed: initTask.fallbackUsed,
+                  resolvedModel: initTask.resolvedModel || selectedModel,
+                },
+              };
+            }
+            return m;
+          })
+        );
 
         // 2. Poll for video completion (or use result immediately if already completed)
         const completedTask =
@@ -354,15 +459,51 @@ export const ChatInterface: React.FC = () => {
             : await VideoApiService.pollVideoUntilComplete(
                 initTask.taskId,
                 (statusUpdate: VideoTaskResponse) => {
+                  if (statusUpdate.enhancedPrompt) {
+                    enhancedPromptText = statusUpdate.enhancedPrompt;
+                  }
                   setMessages((prev) =>
                     prev.map((m) => {
                       if (m.id === agentMsgId) {
+                        const nextStage: PipelineStageKey =
+                          statusUpdate.stage ||
+                          (statusUpdate.progress >= 100
+                            ? 'completed'
+                            : statusUpdate.progress >= 60
+                            ? 'video'
+                            : statusUpdate.progress >= 30 && hasKeyframeStep
+                            ? 'keyframe'
+                            : initialStage);
+                        const nextStageLabel =
+                          statusUpdate.stageLabel ||
+                          (nextStage === 'enhancing'
+                            ? 'Enhancing prompt...'
+                            : nextStage === 'keyframe'
+                            ? 'Rendering keyframe...'
+                            : nextStage === 'completed'
+                            ? 'Completed'
+                            : 'Generating video...');
                         return {
                           ...m,
+                          enhancedPrompt: statusUpdate.enhancedPrompt || m.enhancedPrompt,
                           generationProgress: {
                             stage: statusUpdate.progress >= 90 ? 'done' : 'generating',
                             percent: statusUpdate.progress,
-                            message: statusUpdate.message || 'Generating realistic video frames...',
+                            message: statusUpdate.message || nextStageLabel,
+                          },
+                          pipelineState: {
+                            stage: nextStage,
+                            stageLabel: nextStageLabel,
+                            enhancedPrompt:
+                              statusUpdate.enhancedPrompt || m.pipelineState?.enhancedPrompt,
+                            useDirector: useDirectorForRun,
+                            hasKeyframeStep:
+                              hasKeyframeStep ||
+                              Boolean(statusUpdate.fallbackUsed) ||
+                              nextStage === 'keyframe',
+                            fallbackUsed: statusUpdate.fallbackUsed || m.pipelineState?.fallbackUsed,
+                            resolvedModel:
+                              statusUpdate.resolvedModel || m.pipelineState?.resolvedModel || selectedModel,
                           },
                         };
                       }
@@ -371,7 +512,7 @@ export const ChatInterface: React.FC = () => {
                   );
                 },
                 undefined,
-                1500
+                1200
               );
 
         if (completedTask && completedTask.videoUrl) {
@@ -383,8 +524,14 @@ export const ChatInterface: React.FC = () => {
         if (completedTask && completedTask.enhancedPrompt) {
           enhancedPromptText = completedTask.enhancedPrompt;
         }
+        if (completedTask && completedTask.resolvedModel) {
+          resolvedModelUsed = completedTask.resolvedModel;
+        }
+        if (completedTask && completedTask.fallbackUsed) {
+          fallbackUsed = true;
+        }
       } catch (apiErr) {
-        if (isNvidiaSelected) {
+        if (isSelectedModelNvidia) {
           throw apiErr;
         }
         console.warn('[ChatInterface] Video API call warning (using fallback engine):', apiErr);
@@ -398,7 +545,7 @@ export const ChatInterface: React.FC = () => {
       if (remoteThumbnailUrl) {
         generatedProject.thumbnailUrl = remoteThumbnailUrl;
       }
-      generatedProject.aiModel = selectedModel;
+      generatedProject.aiModel = resolvedModelUsed;
       generatedProject.aspectRatio = activeAspectRatio;
       generatedProject.targetDurationSec = activeDuration;
 
@@ -406,17 +553,19 @@ export const ChatInterface: React.FC = () => {
       setMessages((prev) =>
         prev.map((m) => {
           if (m.id === agentMsgId) {
-            const enhancedNote = enhancedPromptText
-              ? `\n\n✨ **Nemotron Enhanced Prompt:** "${enhancedPromptText}"`
+            const fallbackNote = fallbackUsed
+              ? `\n\n⚡ **Graceful Fallback Active:** Cosmos quota limit reached — automatically rendered via **${resolvedModelUsed}**.`
               : '';
             return {
               ...m,
               isGenerating: false,
+              enhancedPrompt: enhancedPromptText,
               project: generatedProject,
-              text: `🎬 Here is your generated video: **${generatedProject.title}**!\n\nSynthesized with **${selectedModel}** into a high-definition .MP4 stream with synchronized voice narration. You can play the video, scrub the timeline, customize narrator voice, or download the master video below.${enhancedNote}`,
+              text: `🎬 Here is your generated video: **${generatedProject.title}**!\n\nSynthesized with **${resolvedModelUsed}** into a high-definition .MP4 stream with synchronized voice narration. You can play the video, scrub the timeline, customize narrator voice, or download the master video below.${fallbackNote}`,
               actions: [
-                ...(enhancedPromptText ? ['Enhanced prompt with NVIDIA Nemotron'] : []),
-                `Rendered MP4 video with ${selectedModel}`,
+                ...(enhancedPromptText ? ['Enhanced prompt with AI Prompt Director (Nemotron 3.5)'] : []),
+                ...(fallbackUsed ? [`Auto-fallback from Cosmos to ${resolvedModelUsed}`] : []),
+                `Rendered MP4 video with ${resolvedModelUsed}`,
                 'Synchronized voiceover audio narration',
                 'Mastered audio score and subtitles',
                 'Mounted HTML5 MP4 video player stream',
@@ -575,20 +724,73 @@ export const ChatInterface: React.FC = () => {
                     {message.text}
                   </p>
 
-                  {/* Generation In-Progress Animated Card */}
+                  {/* Generation In-Progress Animated Card with Pipeline Stage Tracker & Enhanced Prompt */}
                   {message.isGenerating && message.generationProgress && (
                     <div className="mt-4 rounded-xl bg-slate-950/90 border border-pink-500/30 p-4 space-y-3 shadow-inner">
                       <div className="flex items-center justify-between gap-3">
                         <div className="flex items-center gap-2.5">
                           <div className="h-4 w-4 rounded-full border-2 border-pink-400 border-t-transparent animate-spin" />
                           <span className="text-xs font-bold text-pink-300 uppercase tracking-wider">
-                            GOOGLE VEO • {message.generationProgress.stage.toUpperCase()} STAGE
+                            {message.pipelineState?.stageLabel || 'Generating video...'}
                           </span>
                         </div>
                         <span className="text-xs font-mono font-bold text-slate-200 bg-pink-500/20 px-2 py-0.5 rounded border border-pink-500/30">
                           {message.generationProgress.percent}%
                         </span>
                       </div>
+
+                      {/* Active Pipeline Stage Stepper: Enhancing prompt... -> Rendering keyframe... -> Generating video... */}
+                      {message.pipelineState && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium pt-0.5">
+                          {(() => {
+                            const ps = message.pipelineState;
+                            const steps: Array<{ key: PipelineStageKey; label: string }> = [
+                              ...(ps.useDirector ? [{ key: 'enhancing' as PipelineStageKey, label: 'Enhancing prompt...' }] : []),
+                              ...(ps.hasKeyframeStep ? [{ key: 'keyframe' as PipelineStageKey, label: 'Rendering keyframe...' }] : []),
+                              { key: 'video' as PipelineStageKey, label: 'Generating video...' },
+                            ];
+                            const order: Record<PipelineStageKey, number> = {
+                              enhancing: 0,
+                              keyframe: 1,
+                              video: 2,
+                              completed: 3,
+                            };
+                            const activeRank = order[ps.stage] ?? 0;
+
+                            return steps.map((step, idx) => {
+                              const stepRank = order[step.key];
+                              const isDone = activeRank > stepRank;
+                              const isActive = activeRank === stepRank;
+
+                              return (
+                                <React.Fragment key={step.key}>
+                                  <span
+                                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-all ${
+                                      isDone
+                                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                        : isActive
+                                        ? 'bg-pink-500/20 border-pink-500/50 text-pink-200 shadow-sm shadow-pink-500/20'
+                                        : 'bg-slate-900/70 border-slate-800 text-slate-500'
+                                    }`}
+                                  >
+                                    {isDone ? (
+                                      <CheckCircle2 className="h-3 w-3 text-emerald-400 shrink-0" />
+                                    ) : isActive ? (
+                                      <span className="h-2 w-2 rounded-full bg-pink-400 animate-ping shrink-0" />
+                                    ) : (
+                                      <span className="h-1.5 w-1.5 rounded-full bg-slate-600 shrink-0" />
+                                    )}
+                                    <span>{step.label}</span>
+                                  </span>
+                                  {idx < steps.length - 1 && (
+                                    <ChevronRight className="h-3 w-3 text-slate-600 shrink-0" />
+                                  )}
+                                </React.Fragment>
+                              );
+                            });
+                          })()}
+                        </div>
+                      )}
 
                       {/* Progress Bar */}
                       <div className="h-2 w-full rounded-full bg-slate-800 overflow-hidden relative">
@@ -601,6 +803,32 @@ export const ChatInterface: React.FC = () => {
                       <p className="text-xs text-slate-300 italic flex items-center gap-1.5">
                         <Sparkles className="h-3.5 w-3.5 text-pink-400 shrink-0" />
                         {message.generationProgress.message}
+                      </p>
+
+                      {/* Live Enhanced Prompt Preview from AI Prompt Director (Nemotron 3.5) */}
+                      {(message.pipelineState?.enhancedPrompt || message.enhancedPrompt) && (
+                        <div className="rounded-lg bg-emerald-950/35 border border-emerald-500/30 p-3 space-y-1">
+                          <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                            <Wand2 className="h-3 w-3 text-emerald-400" />
+                            <span>AI Prompt Director (Nemotron 3.5) Enhanced Shot</span>
+                          </div>
+                          <p className="text-xs text-emerald-100/90 leading-relaxed">
+                            “{message.pipelineState?.enhancedPrompt || message.enhancedPrompt}”
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Enhanced Prompt Callout on Completed Message */}
+                  {!message.isGenerating && message.enhancedPrompt && (
+                    <div className="mt-3 rounded-xl bg-emerald-950/30 border border-emerald-500/25 p-3 space-y-1">
+                      <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                        <Wand2 className="h-3 w-3 text-emerald-400" />
+                        <span>AI Prompt Director (Nemotron 3.5) Enhanced Prompt</span>
+                      </div>
+                      <p className="text-xs text-emerald-100/90 leading-relaxed">
+                        “{message.enhancedPrompt}”
                       </p>
                     </div>
                   )}
@@ -655,67 +883,149 @@ export const ChatInterface: React.FC = () => {
                       setSelectedModel(e.target.value);
                       audioEngine.playSFX('click');
                     }}
-                    className="rounded-lg bg-slate-950 border border-pink-500/30 px-2 py-0.5 text-xs font-semibold text-white focus:outline-none focus:border-pink-500 cursor-pointer shadow-sm"
+                    className="rounded-lg bg-slate-950 border border-pink-500/30 px-2 py-0.5 text-xs font-semibold text-white focus:outline-none focus:border-pink-500 cursor-pointer shadow-sm max-w-[270px]"
                   >
                     {models.length > 0 ? (
-                      models.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.name} ({m.badge})
-                        </option>
-                      ))
+                      <>
+                        <optgroup label="NVIDIA NIM Pipelines">
+                          {models
+                            .filter((m) => m.provider === 'nvidia')
+                            .map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.name} ({m.isAvailable ? m.badge : 'Set NVIDIA_API_KEY'})
+                              </option>
+                            ))}
+                        </optgroup>
+                        <optgroup label="External & Standalone Providers">
+                          {models
+                            .filter((m) => m.provider !== 'nvidia')
+                            .map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.name} ({m.isAvailable ? m.badge : `${m.badge} • Key Needed`})
+                              </option>
+                            ))}
+                        </optgroup>
+                      </>
                     ) : (
                       <>
-                        <option value="nvidia/stable-video-diffusion">NVIDIA NIM (FLUX.1 + Stable Video Diffusion)</option>
-                        <option value="minimax/video-01">Minimax Video-01</option>
+                        <option value="stabilityai/stable-video-diffusion">NVIDIA Director + FLUX.1 + SVD</option>
+                        <option value="wan-ai/wan2.2-animate-2-14b">NVIDIA Wan 2.2 Animate (14B)</option>
+                        <option value="nvidia/cosmos-1_0-diffusion-7b">NVIDIA Cosmos 1.0 World Model</option>
+                        <option value="minimax/video-01">MiniMax Video-01</option>
                         <option value="luma/ray">Luma Dream Machine</option>
                         <option value="kwaivgi/kling-v1.6-standard">Kling Video v1.6</option>
-                        <option value="wan-video/wan-2.1-t2v-720p">Wan 2.1 Video Diffusion</option>
                         <option value="fal-ai/minimax-video">Fal.ai Minimax</option>
-                        <option value="fal-ai/luma-dream-machine">Fal.ai Luma</option>
-                        <option value="fal-ai/kling-video/v1/standard/text-to-video">Fal.ai Kling</option>
-                        <option value="runway/gen-3">Runway Gen-3 Alpha</option>
+                        <option value="simulation/cinegen-diffusion">Cinegen Neural Stream Engine</option>
                       </>
                     )}
                   </select>
                 </div>
 
-                {/* Optional Nemotron Prompt Enhancer Toggle */}
-                {(selectedModel.startsWith('nvidia/') || hasNvidia) && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEnhanceWithNemotron((prev) => !prev);
-                      audioEngine.playSFX('click');
-                    }}
-                    title="Expand short prompts into vivid cinematic motion prompts using NVIDIA Nemotron 3.5 Lightning before generating the keyframe"
-                    className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold transition-all cursor-pointer shadow-md ${
-                      enhanceWithNemotron
-                        ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
-                        : 'bg-slate-900/90 border-slate-700 text-slate-400 hover:text-slate-200'
+                {/* AI Prompt Director (Nemotron 3.5) Toggle Switch */}
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={enhanceWithNemotron}
+                  onClick={() => {
+                    setEnhanceWithNemotron((prev) => !prev);
+                    audioEngine.playSFX('click');
+                  }}
+                  title={
+                    hasNvidia
+                      ? `Toggle AI Prompt Director (${providerStatus?.promptDirector?.model || 'nvidia/nemotron-3.5-lightning-30b-a3b'}) to rewrite short prompts into detailed cinematic shot descriptions`
+                      : 'Set NVIDIA_API_KEY in .env to activate AI Prompt Director (Nemotron 3.5)'
+                  }
+                  className={`flex items-center gap-2 px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold transition-all cursor-pointer shadow-md ${
+                    enhanceWithNemotron && hasNvidia
+                      ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-200'
+                      : 'bg-slate-900/90 border-slate-700 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Wand2 className={`h-3.5 w-3.5 ${enhanceWithNemotron && hasNvidia ? 'text-emerald-400' : 'text-slate-500'}`} />
+                  <span>AI Prompt Director (Nemotron 3.5)</span>
+                  <span
+                    className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                      enhanceWithNemotron && hasNvidia ? 'bg-emerald-500' : 'bg-slate-700'
                     }`}
                   >
-                    <Wand2 className={`h-3 w-3 ${enhanceWithNemotron ? 'text-emerald-400' : 'text-slate-500'}`} />
-                    <span>Enhance Prompt with Nemotron</span>
-                    <span className={`px-1.5 py-0.2 rounded text-[10px] font-mono ${enhanceWithNemotron ? 'bg-emerald-500/30 text-emerald-200' : 'bg-slate-800 text-slate-400'}`}>
-                      {enhanceWithNemotron ? 'ON' : 'OFF'}
-                    </span>
-                  </button>
+                    <span
+                      className={`inline-block h-3 w-3 transform rounded-full bg-white shadow transition-transform ${
+                        enhanceWithNemotron && hasNvidia ? 'translate-x-3.5' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </span>
+                </button>
+
+                {/* Optional Reference Image Picker (for Wan 2.2 Animate & Cosmos World) */}
+                {selectedModelInfo?.supportsReferenceImage && (
+                  <div className="flex items-center gap-1">
+                    <input
+                      ref={refImageInputRef}
+                      type="file"
+                      accept="image/*"
+                      onChange={handleReferenceImageUpload}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => refImageInputRef.current?.click()}
+                      title="Attach an optional reference image for character animation or world conditioning"
+                      className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold transition-all cursor-pointer shadow-md ${
+                        referenceImage
+                          ? 'bg-pink-500/20 border-pink-500/50 text-pink-200'
+                          : 'bg-slate-900/90 border-pink-500/20 text-slate-300 hover:text-white hover:border-pink-500/40'
+                      }`}
+                    >
+                      <ImagePlus className="h-3.5 w-3.5 text-pink-400" />
+                      <span className="max-w-[110px] truncate">
+                        {referenceImage ? referenceImageName || 'Ref Image' : 'Ref Image'}
+                      </span>
+                    </button>
+                    {referenceImage && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReferenceImage(null);
+                          setReferenceImageName('');
+                          if (refImageInputRef.current) refImageInputRef.current.value = '';
+                        }}
+                        title="Remove reference image"
+                        className="p-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
                 )}
 
                 {/* API Key Connection Status Indicator */}
                 <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/90 border border-pink-500/20 text-[11px] font-mono shadow-md">
-                  <span className={`h-2 w-2 rounded-full ${hasNvidia || hasReplicate || hasMiniMax || hasFal ? 'bg-emerald-400 animate-pulse' : 'bg-pink-400'}`} />
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      selectedModelInfo?.isAvailable && selectedModelInfo?.provider !== 'simulation'
+                        ? 'bg-emerald-400 animate-pulse'
+                        : hasNvidia || hasReplicate || hasMiniMax || hasFal
+                        ? 'bg-emerald-400'
+                        : 'bg-pink-400'
+                    }`}
+                  />
                   <span className="text-slate-300 font-semibold">
-                    {selectedModel.startsWith('nvidia/') && hasNvidia
+                    {isSelectedModelNvidia && hasNvidia
                       ? 'NVIDIA NIM Live'
-                      : hasReplicate
+                      : selectedModelInfo?.provider === 'replicate' && hasReplicate
                       ? 'Replicate Live'
-                      : hasNvidia
-                      ? 'NVIDIA NIM Live'
-                      : hasMiniMax
+                      : selectedModelInfo?.provider === 'minimax' && hasMiniMax
                       ? 'MiniMax Live'
-                      : hasFal
+                      : selectedModelInfo?.provider === 'fal' && hasFal
                       ? 'Fal.ai Live'
+                      : hasNvidia
+                      ? 'NVIDIA NIM Ready'
+                      : hasReplicate
+                      ? 'Replicate Ready'
+                      : hasMiniMax
+                      ? 'MiniMax Ready'
+                      : hasFal
+                      ? 'Fal.ai Ready'
                       : 'Autonomous Engine'}
                   </span>
                 </div>

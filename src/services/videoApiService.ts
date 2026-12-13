@@ -1,14 +1,57 @@
 import { AspectRatio, Resolution } from '../types/cinegen';
 
+export type VideoProviderId = 'nvidia' | 'replicate' | 'minimax' | 'fal' | 'simulation';
+export type PipelineStageKey = 'enhancing' | 'keyframe' | 'video' | 'completed';
+
 export interface VideoModelInfo {
   id: string;
   name: string;
-  provider: 'nvidia' | 'replicate' | 'minimax' | 'fal' | 'simulation';
+  provider: VideoProviderId;
+  pipeline?: string;
   description: string;
   badge: string;
   isAvailable: boolean;
+  supportsReferenceImage?: boolean;
+  supportsPromptDirector?: boolean;
   maxDuration: number;
   supportedAspectRatios: string[];
+}
+
+export interface ProviderStatusEntry {
+  id: VideoProviderId;
+  name: string;
+  active: boolean;
+  configured: boolean;
+  integrateBaseUrl?: string;
+  genaiBaseUrl?: string;
+  models?: {
+    director: string;
+    critic: string;
+    image: string;
+    video: string;
+    animate: string;
+    world: string;
+  };
+}
+
+export interface ProvidersResponse {
+  success: boolean;
+  defaultProvider: VideoProviderId;
+  defaultModel: string;
+  enablePromptDirector: boolean;
+  promptDirector: {
+    enabled: boolean;
+    available: boolean;
+    model: string;
+    criticModel: string;
+    provider: 'nvidia';
+  };
+  hasNvidiaKey: boolean;
+  hasReplicateToken: boolean;
+  hasMiniMaxKey: boolean;
+  hasFalKey: boolean;
+  providers: Record<VideoProviderId, ProviderStatusEntry>;
+  models: VideoModelInfo[];
 }
 
 export interface VideoModelsResponse {
@@ -18,27 +61,34 @@ export interface VideoModelsResponse {
   hasReplicateToken: boolean;
   hasMiniMaxKey?: boolean;
   hasFalKey: boolean;
+  defaultProvider?: VideoProviderId;
   defaultModel: string;
+  enablePromptDirector?: boolean;
   models: VideoModelInfo[];
 }
 
 export interface VideoGenerationRequest {
   prompt: string;
   model?: string;
+  provider?: VideoProviderId;
   aspectRatio?: AspectRatio;
   duration?: number;
   resolution?: Resolution;
   waitForCompletion?: boolean;
   enhancePrompt?: boolean;
+  referenceImage?: string;
 }
 
 export interface VideoTaskResponse {
   success: boolean;
   taskId: string;
   remoteId?: string;
-  provider?: string;
+  provider?: VideoProviderId | string;
   model: string;
+  resolvedModel?: string;
   status: 'starting' | 'processing' | 'completed' | 'failed' | 'canceled';
+  stage?: PipelineStageKey;
+  stageLabel?: string;
   progress: number;
   message: string;
   videoUrl?: string;
@@ -46,6 +96,8 @@ export interface VideoTaskResponse {
   estimatedTimeSec?: number;
   prompt?: string;
   enhancedPrompt?: string;
+  fallbackUsed?: boolean;
+  fallbackReason?: string;
   code?: string;
   error?: string;
   elapsedSec?: number;
@@ -54,9 +106,117 @@ export interface VideoTaskResponse {
 
 const API_BASE = '/api';
 
+const OFFLINE_FALLBACK_MODELS: VideoModelInfo[] = [
+  {
+    id: 'stabilityai/stable-video-diffusion',
+    name: 'NVIDIA Director + FLUX.1 + SVD',
+    provider: 'nvidia',
+    pipeline: 'text-to-video',
+    description: 'FLUX.1-dev 1024×576 keyframe animated via Stable Video Diffusion with Nemotron 3.5 Prompt Director',
+    badge: 'NVIDIA T2V',
+    isAvailable: false,
+    supportsReferenceImage: false,
+    supportsPromptDirector: true,
+    maxDuration: 4,
+    supportedAspectRatios: ['16:9'],
+  },
+  {
+    id: 'wan-ai/wan2.2-animate-2-14b',
+    name: 'NVIDIA Wan 2.2 Animate (14B)',
+    provider: 'nvidia',
+    pipeline: 'character-animation',
+    description: 'Character animation & motion transfer via Wan 2.2 Animate',
+    badge: 'Wan 2.2 Animate',
+    isAvailable: false,
+    supportsReferenceImage: true,
+    supportsPromptDirector: true,
+    maxDuration: 5,
+    supportedAspectRatios: ['16:9', '9:16', '1:1'],
+  },
+  {
+    id: 'nvidia/cosmos-1_0-diffusion-7b',
+    name: 'NVIDIA Cosmos 1.0 World Model',
+    provider: 'nvidia',
+    pipeline: 'world-simulation',
+    description: 'Physics-aware world simulation with automatic FLUX + SVD fallback on quota limits',
+    badge: 'Cosmos World',
+    isAvailable: false,
+    supportsReferenceImage: true,
+    supportsPromptDirector: true,
+    maxDuration: 5,
+    supportedAspectRatios: ['16:9'],
+  },
+  {
+    id: 'minimax/video-01',
+    name: 'MiniMax Video-01',
+    provider: 'replicate',
+    pipeline: 'external-cloud',
+    description: 'Ultra-photorealistic cinematic motion & facial detail',
+    badge: 'Replicate',
+    isAvailable: false,
+    supportsReferenceImage: false,
+    supportsPromptDirector: false,
+    maxDuration: 6,
+    supportedAspectRatios: ['16:9', '9:16', '1:1'],
+  },
+  {
+    id: 'simulation/cinegen-diffusion',
+    name: 'Cinegen Neural Stream Engine',
+    provider: 'simulation',
+    pipeline: 'simulation',
+    description: 'Standalone photorealistic diffusion preview stream (Zero API key required)',
+    badge: 'Instant Ready',
+    isAvailable: true,
+    supportsReferenceImage: false,
+    supportsPromptDirector: false,
+    maxDuration: 60,
+    supportedAspectRatios: ['16:9', '9:16', '1:1'],
+  },
+];
+
 export class VideoApiService {
   /**
-   * Fetches supported AI video diffusion models and server API key status
+   * Fetches unified provider readiness & active models from GET /api/providers
+   */
+  static async getProviders(): Promise<ProvidersResponse> {
+    try {
+      const res = await fetch(`${API_BASE}/providers`);
+      if (!res.ok) {
+        throw new Error(`Failed to load providers: ${res.statusText}`);
+      }
+      return await res.json();
+    } catch (err) {
+      console.warn('[VideoApiService] getProviders failed, returning offline defaults:', err);
+      return {
+        success: true,
+        defaultProvider: 'simulation',
+        defaultModel: 'simulation/cinegen-diffusion',
+        enablePromptDirector: true,
+        promptDirector: {
+          enabled: true,
+          available: false,
+          model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+          criticModel: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+          provider: 'nvidia',
+        },
+        hasNvidiaKey: false,
+        hasReplicateToken: false,
+        hasMiniMaxKey: false,
+        hasFalKey: false,
+        providers: {
+          nvidia: { id: 'nvidia', name: 'NVIDIA NIM', active: false, configured: false },
+          replicate: { id: 'replicate', name: 'Replicate', active: false, configured: false },
+          minimax: { id: 'minimax', name: 'MiniMax Direct', active: false, configured: false },
+          fal: { id: 'fal', name: 'Fal.ai', active: false, configured: false },
+          simulation: { id: 'simulation', name: 'Cinegen Neural Stream', active: true, configured: true },
+        },
+        models: OFFLINE_FALLBACK_MODELS,
+      };
+    }
+  }
+
+  /**
+   * Fetches supported AI video diffusion models and server API key status (legacy endpoint)
    */
   static async getModels(): Promise<VideoModelsResponse> {
     try {
@@ -73,59 +233,10 @@ export class VideoApiService {
         hasReplicateToken: false,
         hasMiniMaxKey: false,
         hasFalKey: false,
-        defaultModel: 'minimax/video-01',
-        models: [
-          {
-            id: 'nvidia/stable-video-diffusion',
-            name: 'NVIDIA NIM (FLUX.1 + Stable Video Diffusion)',
-            provider: 'nvidia',
-            description: 'FLUX.1-dev 1024×576 keyframe animated via Stable Video Diffusion with optional Nemotron enhancement',
-            badge: 'NVIDIA NIM',
-            isAvailable: false,
-            maxDuration: 4,
-            supportedAspectRatios: ['16:9'],
-          },
-          {
-            id: 'minimax/video-01',
-            name: 'MiniMax Video-01',
-            provider: 'replicate',
-            description: 'Ultra-photorealistic cinematic motion & facial detail',
-            badge: 'Recommended',
-            isAvailable: true,
-            maxDuration: 6,
-            supportedAspectRatios: ['16:9', '9:16', '1:1'],
-          },
-          {
-            id: 'kwaivgi/kling-v1.6-standard',
-            name: 'Kling Video v1.6 Standard',
-            provider: 'replicate',
-            description: 'High temporal consistency and realistic fluid dynamics',
-            badge: 'Next-Gen Kling',
-            isAvailable: true,
-            maxDuration: 5,
-            supportedAspectRatios: ['16:9', '9:16', '1:1'],
-          },
-          {
-            id: 'luma/ray',
-            name: 'Luma Dream Machine (Ray)',
-            provider: 'replicate',
-            description: 'High-speed camera tracking & realistic depth',
-            badge: 'High Action',
-            isAvailable: true,
-            maxDuration: 5,
-            supportedAspectRatios: ['16:9', '9:16', '1:1'],
-          },
-          {
-            id: 'wan-video/wan-2.1-t2v-720p',
-            name: 'Wan 2.1 Diffusion (720p)',
-            provider: 'replicate',
-            description: 'Open-weights diffusion with high prompt adherence',
-            badge: 'Wan 2.1',
-            isAvailable: true,
-            maxDuration: 5,
-            supportedAspectRatios: ['16:9', '9:16', '1:1'],
-          }
-        ]
+        defaultProvider: 'simulation',
+        defaultModel: 'simulation/cinegen-diffusion',
+        enablePromptDirector: true,
+        models: OFFLINE_FALLBACK_MODELS,
       };
     }
   }
@@ -210,10 +321,10 @@ export class VideoApiService {
     taskId: string,
     onProgress: (status: VideoTaskResponse) => void,
     signal?: AbortSignal,
-    intervalMs: number = 2000
+    intervalMs: number = 1500
   ): Promise<VideoTaskResponse> {
     let attempts = 0;
-    const maxAttempts = 120; // ~4 minutes max polling window
+    const maxAttempts = 160; // ~4 minutes max polling window
 
     return new Promise((resolve, reject) => {
       const interval = setInterval(async () => {
@@ -280,7 +391,7 @@ export class VideoApiService {
         if (onProgress) onProgress(status);
       },
       signal,
-      2000
+      1500
     );
   }
 
