@@ -12,11 +12,14 @@
 import {
   DEFAULT_NVIDIA_IMAGE_FALLBACK_MODELS,
   DEFAULT_NVIDIA_IMAGE_MODEL,
+  MAX_IMAGE_PROMPT_CHARS,
   buildNvidiaKeyframePayload,
   compressKeyframeForSvd,
   extractKeyframeBase64,
+  extractUpstreamErrorDetail,
   getNvidiaImageModelCandidates,
   parseFallbackModelList,
+  sanitizeNvidiaImagePrompt,
 } from '../nvidiaNimService.ts';
 
 export type VideoProviderId = 'nvidia' | 'replicate' | 'minimax' | 'fal' | 'simulation';
@@ -287,27 +290,6 @@ function normalizeImageInput(rawImage: string): string {
   return `data:${mime};base64,${cleanBase64}`;
 }
 
-function extractUpstreamErrorDetail(rawBody: string): string {
-  if (!rawBody) return '';
-  try {
-    const parsed = JSON.parse(rawBody) as Record<string, unknown>;
-    const nestedError =
-      parsed.error && typeof parsed.error === 'object'
-        ? (parsed.error as Record<string, unknown>).message
-        : undefined;
-    const detail =
-      (typeof parsed.detail === 'string' && parsed.detail) ||
-      (typeof parsed.message === 'string' && parsed.message) ||
-      (typeof parsed.title === 'string' && parsed.title) ||
-      (typeof parsed.error === 'string' && parsed.error) ||
-      (typeof nestedError === 'string' && nestedError) ||
-      '';
-    return detail.trim().slice(0, 300);
-  } catch {
-    return rawBody.trim().slice(0, 300);
-  }
-}
-
 function buildNvidiaHttpError(
   status: number,
   rawBody: string,
@@ -327,7 +309,7 @@ function buildNvidiaHttpError(
 
   if (status === 401) {
     return new VideoAgentError(
-      `NVIDIA NIM authentication failed (401) during ${stageLabel}: Your NVIDIA_API_KEY is invalid or expired. Verify your nvapi- key at https://build.nvidia.com.`,
+      `NVIDIA NIM authentication failed (401) during ${stageLabel}: Your NVIDIA_API_KEY is invalid or expired. Verify your nvapi- key at https://build.nvidia.com.${detail ? ` (${detail})` : ''}`,
       401,
       'INVALID_API_KEY',
       stage,
@@ -381,7 +363,7 @@ function buildNvidiaHttpError(
   }
   if (status === 408 || status === 504) {
     return new VideoAgentError(
-      `NVIDIA NIM upstream request timed out (${status}) during ${stageLabel}. Please retry shortly.`,
+      `NVIDIA NIM upstream request timed out (${status}) during ${stageLabel}. Please retry shortly.${detail ? ` (${detail})` : ''}`,
       504,
       'UPSTREAM_TIMEOUT',
       stage,
@@ -1002,7 +984,7 @@ export class VideoGenerationAgent {
             {
               role: 'system',
               content:
-                'You are an award-winning film director and visual prompt engineer for AI text-to-video diffusion. Rewrite short user prompts into a single vivid, detailed cinematic shot description (60-90 words) specifying camera framing and motion, lens depth of field, lighting, atmosphere, textures, and natural physical movement. Output ONLY the enhanced cinematic prompt with no quotes, labels, or markdown.',
+                'You are an award-winning film director and visual prompt engineer for AI text-to-video diffusion. Rewrite short user prompts into a single concise, vivid cinematic shot description strictly under 650 characters (about 60-85 words) specifying camera framing and motion, lens depth of field, lighting, atmosphere, textures, and natural physical movement. Output ONLY the enhanced cinematic prompt with no quotes, labels, URLs, or markdown.',
             },
             {
               role: 'user',
@@ -1010,7 +992,7 @@ export class VideoGenerationAgent {
             },
           ],
           temperature: 0.65,
-          max_tokens: 240,
+          max_tokens: 180,
           stream: false,
         }),
       },
@@ -1028,19 +1010,22 @@ export class VideoGenerationAgent {
     const rawContent = data?.choices?.[0]?.message?.content;
     const cleaned =
       typeof rawContent === 'string'
-        ? rawContent.trim().replace(/^["'“”]+|["'“”]+$/g, '').trim()
+        ? sanitizeNvidiaImagePrompt(
+            rawContent.trim().replace(/^["'“”]+|["'“”]+$/g, '').trim(),
+            MAX_IMAGE_PROMPT_CHARS
+          )
         : '';
 
     return {
       originalPrompt: cleanPrompt,
-      enhancedPrompt: cleaned || cleanPrompt,
+      enhancedPrompt: cleaned || sanitizeNvidiaImagePrompt(cleanPrompt, MAX_IMAGE_PROMPT_CHARS),
       model: directorModel,
     };
   }
 
   /**
    * Generates a keyframe via `${NVIDIA_GENAI_BASE_URL}/${modelId}` iterating through
-   * `[NVIDIA_IMAGE_MODEL, ...NVIDIA_IMAGE_FALLBACK_MODELS]` with automatic fallback on 410 / 404.
+   * `[NVIDIA_IMAGE_MODEL, ...NVIDIA_IMAGE_FALLBACK_MODELS]` with automatic fallback on 410 / 404 / 422.
    */
   public async generateKeyframe(
     prompt: string,
@@ -1072,6 +1057,7 @@ export class VideoGenerationAgent {
     );
 
     let lastError: VideoAgentError | null = null;
+    const attemptErrors: string[] = [];
 
     for (let i = 0; i < candidates.length; i++) {
       const modelId = candidates[i];
@@ -1094,17 +1080,34 @@ export class VideoGenerationAgent {
         options?.signal
       );
 
-      if (response.status === 410 || response.status === 404) {
+      if (response.status === 410 || response.status === 404 || response.status === 422) {
         const errText = await response.text();
+        const detail = extractUpstreamErrorDetail(errText);
         lastError = buildNvidiaHttpError(response.status, errText, 'keyframe', modelId);
+        attemptErrors.push(`${modelId} (${response.status}${detail ? `: ${detail}` : ''})`);
         const nextModel = candidates[i + 1];
         if (nextModel) {
+          const statusReason =
+            response.status === 410
+              ? 'Gone / End-of-Life'
+              : response.status === 404
+              ? 'Not Found'
+              : 'Unprocessable Entity';
           console.warn(
-            `[VideoAgent] Keyframe model "${modelId}" returned HTTP ${response.status} (${
-              response.status === 410 ? 'Gone / End-of-Life' : 'Not Found'
-            }). Automatically falling back to "${nextModel}"...`
+            `[VideoAgent] Keyframe model "${modelId}" returned HTTP ${response.status} (${statusReason})${
+              detail ? ` — ${detail}` : ''
+            }. Automatically falling back to "${nextModel}"...`
           );
           continue;
+        }
+        if (attemptErrors.length > 1) {
+          throw new VideoAgentError(
+            `NVIDIA keyframe rendering failed across all models (${attemptErrors.join(' | ')})`,
+            lastError.statusCode,
+            lastError.code,
+            'keyframe',
+            'nvidia'
+          );
         }
         throw lastError;
       }

@@ -13,8 +13,10 @@ export const DEFAULT_NVIDIA_BASE_URL = 'https://integrate.api.nvidia.com/v1';
 export const DEFAULT_NVIDIA_GENAI_BASE_URL = 'https://ai.api.nvidia.com/v1/genai';
 export const DEFAULT_NVIDIA_IMAGE_MODEL = 'black-forest-labs/flux.2-klein-4b';
 export const DEFAULT_NVIDIA_IMAGE_FALLBACK_MODELS =
-  'qwen/qwen-image,black-forest-labs/flux.1-schnell';
+  'black-forest-labs/flux-3-image-klein,qwen/qwen-image,black-forest-labs/flux.1-schnell';
 export const DEFAULT_NVIDIA_VIDEO_MODEL = 'stabilityai/stable-video-diffusion';
+
+export const MAX_IMAGE_PROMPT_CHARS = 780;
 
 export const MAX_SVD_KEYFRAME_BYTES = 180 * 1024; // 180 KB safety ceiling for inline SVD JSON payloads
 
@@ -179,28 +181,98 @@ function requireNvidiaApiKey(overrideKey?: string): string {
   return apiKey;
 }
 
+function stringifyUpstreamErrorField(value: unknown): string {
+  if (typeof value === 'string') {
+    return value.trim();
+  }
+  if (Array.isArray(value)) {
+    const parts = value
+      .map((item) => {
+        if (typeof item === 'string') return item.trim();
+        if (item && typeof item === 'object') {
+          const obj = item as Record<string, unknown>;
+          const loc = Array.isArray(obj.loc)
+            ? obj.loc.map((part) => String(part)).join('.')
+            : typeof obj.loc === 'string'
+            ? obj.loc
+            : '';
+          const msg =
+            (typeof obj.msg === 'string' && obj.msg.trim()) ||
+            (typeof obj.message === 'string' && obj.message.trim()) ||
+            (typeof obj.detail === 'string' && obj.detail.trim()) ||
+            '';
+          if (msg) {
+            return loc ? `${loc}: ${msg}` : msg;
+          }
+          try {
+            return JSON.stringify(obj);
+          } catch {
+            return '';
+          }
+        }
+        return String(item ?? '').trim();
+      })
+      .filter(Boolean);
+    return parts.join('; ');
+  }
+  if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    const nested =
+      stringifyUpstreamErrorField(obj.detail) ||
+      stringifyUpstreamErrorField(obj.message) ||
+      stringifyUpstreamErrorField(obj.error) ||
+      stringifyUpstreamErrorField(obj.title);
+    if (nested) return nested;
+    try {
+      return JSON.stringify(obj);
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
 /**
  * Extracts a concise human-readable detail string from an upstream error payload.
+ * Supports string, nested object, and FastAPI/Pydantic array formats for `detail`, `message`, `error`, `errors`, and `title`.
  */
-function extractUpstreamErrorDetail(rawBody: string): string {
-  if (!rawBody) return '';
+export function extractUpstreamErrorDetail(rawBody: string): string {
+  if (!rawBody || !rawBody.trim()) return '';
   try {
     const parsed = JSON.parse(rawBody) as Record<string, unknown>;
-    const nestedError =
-      parsed.error && typeof parsed.error === 'object'
-        ? (parsed.error as Record<string, unknown>).message
-        : undefined;
     const detail =
-      (typeof parsed.detail === 'string' && parsed.detail) ||
-      (typeof parsed.message === 'string' && parsed.message) ||
-      (typeof parsed.title === 'string' && parsed.title) ||
-      (typeof parsed.error === 'string' && parsed.error) ||
-      (typeof nestedError === 'string' && nestedError) ||
-      '';
-    return detail.trim().slice(0, 300);
+      stringifyUpstreamErrorField(parsed.detail) ||
+      stringifyUpstreamErrorField(parsed.message) ||
+      stringifyUpstreamErrorField(parsed.error) ||
+      stringifyUpstreamErrorField(parsed.errors) ||
+      stringifyUpstreamErrorField(parsed.title) ||
+      rawBody.trim();
+    return detail.replace(/\s+/g, ' ').trim().slice(0, 500);
   } catch {
-    return rawBody.trim().slice(0, 300);
+    return rawBody.replace(/\s+/g, ' ').trim().slice(0, 500);
   }
+}
+
+/**
+ * Sanitizes and hard-truncates image prompts before sending them to NVIDIA NIM image models:
+ * - Strips accidental `"data:"` substrings that trigger NVIDIA's content/safety filter
+ * - Collapses excessive whitespace
+ * - Enforces a strict maximum character length (default 780 characters)
+ */
+export function sanitizeNvidiaImagePrompt(
+  prompt: string,
+  maxLength: number = MAX_IMAGE_PROMPT_CHARS
+): string {
+  const cleaned = prompt
+    .replace(/data:/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (cleaned.length <= maxLength) {
+    return cleaned;
+  }
+
+  return cleaned.slice(0, maxLength).trim();
 }
 
 /**
@@ -224,7 +296,7 @@ function buildNvidiaHttpError(
 
   if (status === 401) {
     return new NvidiaNimError(
-      `NVIDIA NIM authentication failed (401) during ${stageLabel}: Your NVIDIA_API_KEY is invalid or expired. Verify your nvapi- key at https://build.nvidia.com and update .env.`,
+      `NVIDIA NIM authentication failed (401) during ${stageLabel}: Your NVIDIA_API_KEY is invalid or expired. Verify your nvapi- key at https://build.nvidia.com and update .env.${detail ? ` (${detail})` : ''}`,
       401,
       'INVALID_API_KEY',
       stage
@@ -233,7 +305,7 @@ function buildNvidiaHttpError(
 
   if (status === 403) {
     return new NvidiaNimError(
-      `NVIDIA NIM access denied (403) during ${stageLabel}: Your nvapi- key does not have permission for this model or endpoint. Verify your key permissions at https://build.nvidia.com.`,
+      `NVIDIA NIM access denied (403) during ${stageLabel}: Your nvapi- key does not have permission for this model or endpoint. Verify your key permissions at https://build.nvidia.com.${detail ? ` (${detail})` : ''}`,
       403,
       'FORBIDDEN',
       stage
@@ -242,7 +314,7 @@ function buildNvidiaHttpError(
 
   if (status === 402) {
     return new NvidiaNimError(
-      `NVIDIA NIM credit limit reached (402) during ${stageLabel}: Your account has insufficient API credits. Top up credits or check your account quota at https://build.nvidia.com.`,
+      `NVIDIA NIM credit limit reached (402) during ${stageLabel}: Your account has insufficient API credits. Top up credits or check your account quota at https://build.nvidia.com.${detail ? ` (${detail})` : ''}`,
       402,
       'INSUFFICIENT_CREDITS',
       stage
@@ -269,7 +341,7 @@ function buildNvidiaHttpError(
 
   if (status === 429) {
     return new NvidiaNimError(
-      `NVIDIA NIM rate limit exceeded (429) during ${stageLabel}: Too many requests or concurrent invocations. Please wait a moment and try again.`,
+      `NVIDIA NIM rate limit exceeded (429) during ${stageLabel}: Too many requests or concurrent invocations. Please wait a moment and try again.${detail ? ` (${detail})` : ''}`,
       429,
       'RATE_LIMITED',
       stage
@@ -278,7 +350,7 @@ function buildNvidiaHttpError(
 
   if (status === 408 || status === 504) {
     return new NvidiaNimError(
-      `NVIDIA NIM upstream request timed out (${status}) during ${stageLabel}. Please retry in a few seconds.`,
+      `NVIDIA NIM upstream request timed out (${status}) during ${stageLabel}. Please retry in a few seconds.${detail ? ` (${detail})` : ''}`,
       504,
       'UPSTREAM_TIMEOUT',
       stage
@@ -406,48 +478,40 @@ export function buildNvidiaKeyframePayload(
   }
 ): Record<string, unknown> {
   const normalizedModel = modelId.toLowerCase();
-  const cleanPrompt = prompt.trim();
-  const seed = options?.seed ?? 0;
+  const cleanPrompt = sanitizeNvidiaImagePrompt(prompt, MAX_IMAGE_PROMPT_CHARS);
 
-  // FLUX.2-klein-4b uses fast 1-4 step distillation and supports 64px-aligned dimensions (768..1344)
+  // FLUX.2-klein-4b: strictly { prompt, width: 1024, height: 576, steps: 4 }
+  // (never send steps > 4, seed, cfg_scale, samples, or aspect_ratio — NVIDIA NIM rejects extra fields with 422)
   if (normalizedModel.includes('flux.2-klein')) {
-    const requestedWidth = options?.width ?? 1024;
-    const requestedHeight = options?.height ?? 576;
-    const aspect = requestedWidth / Math.max(1, requestedHeight);
-    // Keep 16:9 framing within flux.2-klein's supported [768..1344] range (1344x768 is ~16:9)
-    const width = aspect > 1.2 ? 1344 : Math.min(1344, Math.max(768, Math.round(requestedWidth / 64) * 64));
-    const height = aspect > 1.2 ? 768 : Math.min(1344, Math.max(768, Math.round(requestedHeight / 64) * 64));
     const steps = Math.min(4, Math.max(1, options?.steps ?? 4));
     return {
       prompt: cleanPrompt,
-      width,
-      height,
+      width: 1024,
+      height: 576,
       steps,
-      seed,
     };
   }
 
-  // FLUX.1-schnell uses 1-4 steps and does not accept cfg_scale
+  // FLUX-3-image-klein & Qwen-Image: { prompt, width: 1024, height: 1024, steps: 25, cfg_scale: 3.5, samples: 1 }
+  if (normalizedModel.includes('flux-3-image-klein') || normalizedModel.includes('qwen')) {
+    return {
+      prompt: cleanPrompt,
+      width: 1024,
+      height: 1024,
+      steps: options?.steps ?? 25,
+      cfg_scale: options?.cfgScale ?? 3.5,
+      samples: 1,
+    };
+  }
+
+  // FLUX.1-schnell: strictly { prompt, width: 1024, height: 576, steps: 4 }
   if (normalizedModel.includes('flux.1-schnell')) {
     const steps = Math.min(4, Math.max(1, options?.steps ?? 4));
     return {
       prompt: cleanPrompt,
-      width: options?.width ?? 1024,
-      height: options?.height ?? 576,
+      width: 1024,
+      height: 576,
       steps,
-      seed,
-    };
-  }
-
-  // Qwen-Image and general NVIDIA GenAI text-to-image endpoints
-  if (normalizedModel.includes('qwen')) {
-    return {
-      prompt: cleanPrompt,
-      width: options?.width ?? 1024,
-      height: options?.height ?? 576,
-      steps: options?.steps ?? 30,
-      cfg_scale: options?.cfgScale ?? 4.0,
-      seed,
     };
   }
 
@@ -457,7 +521,7 @@ export function buildNvidiaKeyframePayload(
     height: options?.height ?? 576,
     steps: options?.steps ?? 25,
     cfg_scale: options?.cfgScale ?? 3.5,
-    seed,
+    samples: 1,
   };
 }
 
@@ -780,7 +844,7 @@ export async function enhancePromptWithNemotron(
           {
             role: 'system',
             content:
-              'You are a cinematic director and visual prompt engineer for AI text-to-video diffusion. Expand short user prompts into a single concise, vivid cinematic scene and motion description (under 90 words) with camera movement, lighting, lens depth, atmosphere, and natural physical motion. Output ONLY the enhanced prompt text with no quotes, markdown, or commentary.',
+              'You are a cinematic director and visual prompt engineer for AI text-to-video diffusion. Expand short user prompts into a single concise, vivid cinematic scene and motion description strictly under 650 characters (about 60-85 words) with camera movement, lighting, lens depth, atmosphere, and natural physical motion. Output ONLY the enhanced prompt text with no quotes, markdown, URLs, or commentary.',
           },
           {
             role: 'user',
@@ -788,7 +852,7 @@ export async function enhancePromptWithNemotron(
           },
         ],
         temperature: 0.6,
-        max_tokens: 220,
+        max_tokens: 180,
         stream: false,
       }),
     },
@@ -808,14 +872,15 @@ export async function enhancePromptWithNemotron(
     return prompt.trim();
   }
 
-  // Strip surrounding quotation marks if the LLM wrapped its reply
-  return content.trim().replace(/^["'“”]+|["'“”]+$/g, '').trim() || prompt.trim();
+  // Strip surrounding quotation marks if the LLM wrapped its reply, and sanitize/truncate to safe length
+  const cleaned = content.trim().replace(/^["'“”]+|["'“”]+$/g, '').trim();
+  return sanitizeNvidiaImagePrompt(cleaned || prompt.trim(), MAX_IMAGE_PROMPT_CHARS);
 }
 
 /**
  * 2A. Keyframe Generation via NVIDIA GenAI Image Models with Automatic Fallback
  * Iterates through [NVIDIA_IMAGE_MODEL, ...NVIDIA_IMAGE_FALLBACK_MODELS], automatically
- * falling back on HTTP 410 (Gone / End-of-Life) or 404 (Not Found).
+ * falling back on HTTP 410 (Gone / End-of-Life), 404 (Not Found), or 422 (Unprocessable Entity).
  */
 export async function generateKeyframeWithFlux(
   prompt: string,
@@ -834,6 +899,7 @@ export async function generateKeyframeWithFlux(
   const candidates = getNvidiaImageModelCandidates();
 
   let lastError: NvidiaNimError | null = null;
+  const attemptErrors: string[] = [];
 
   for (let i = 0; i < candidates.length; i++) {
     const modelId = candidates[i];
@@ -856,17 +922,33 @@ export async function generateKeyframeWithFlux(
       options?.signal
     );
 
-    if (response.status === 410 || response.status === 404) {
+    if (response.status === 410 || response.status === 404 || response.status === 422) {
       const errText = await response.text();
+      const detail = extractUpstreamErrorDetail(errText);
       lastError = buildNvidiaHttpError(response.status, errText, 'keyframe', modelId);
+      attemptErrors.push(`${modelId} (${response.status}${detail ? `: ${detail}` : ''})`);
       const nextModel = candidates[i + 1];
       if (nextModel) {
+        const statusReason =
+          response.status === 410
+            ? 'Gone / End-of-Life'
+            : response.status === 404
+            ? 'Not Found'
+            : 'Unprocessable Entity';
         console.warn(
-          `[NVIDIA NIM] Keyframe model "${modelId}" returned HTTP ${response.status} (${
-            response.status === 410 ? 'Gone / End-of-Life' : 'Not Found'
-          }). Automatically falling back to "${nextModel}"...`
+          `[NVIDIA NIM] Keyframe model "${modelId}" returned HTTP ${response.status} (${statusReason})${
+            detail ? ` — ${detail}` : ''
+          }. Automatically falling back to "${nextModel}"...`
         );
         continue;
+      }
+      if (attemptErrors.length > 1) {
+        throw new NvidiaNimError(
+          `NVIDIA keyframe generation failed across all models (${attemptErrors.join(' | ')})`,
+          lastError.statusCode,
+          lastError.code,
+          'keyframe'
+        );
       }
       throw lastError;
     }
