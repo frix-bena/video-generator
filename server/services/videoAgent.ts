@@ -3,11 +3,21 @@
  *
  * Orchestrates all configured video generation models behind a single native `fetch` interface:
  * 1. Prompt Director (NVIDIA Nemotron 3.5 Lightning via Integrate Chat Completions API)
- * 2. NVIDIA Standard Text-to-Video (FLUX.1-dev 1024x576 keyframe -> Stable Video Diffusion)
+ * 2. NVIDIA Standard Text-to-Video (FLUX.2-klein-4b / fallback keyframe -> Stable Video Diffusion)
  * 3. NVIDIA Character Animation (Wan 2.2 Animate 14B with optional reference image)
  * 4. NVIDIA World / Physics Simulation (Cosmos 1.0 Diffusion 7B with graceful FLUX+SVD fallback on 429/402/quota errors)
  * 5. External Cloud Providers (Replicate, MiniMax Direct, Fal.ai Serverless Queue) + Simulation fallback
  */
+
+import {
+  DEFAULT_NVIDIA_IMAGE_FALLBACK_MODELS,
+  DEFAULT_NVIDIA_IMAGE_MODEL,
+  buildNvidiaKeyframePayload,
+  compressKeyframeForSvd,
+  extractKeyframeBase64,
+  getNvidiaImageModelCandidates,
+  parseFallbackModelList,
+} from '../nvidiaNimService.ts';
 
 export type VideoProviderId = 'nvidia' | 'replicate' | 'minimax' | 'fal' | 'simulation';
 export type NvidiaPipelineKind = 'text-to-video' | 'character-animation' | 'world-simulation';
@@ -20,6 +30,7 @@ export interface VideoAgentConfig {
   nvidiaDirectorModel: string;
   nvidiaCriticModel: string;
   nvidiaImageModel: string;
+  nvidiaImageFallbackModels: string[];
   nvidiaVideoModel: string;
   nvidiaAnimateModel: string;
   nvidiaWorldModel: string;
@@ -153,6 +164,7 @@ export interface KeyframeResult {
   base64: string;
   mimeType: string;
   dataUri: string;
+  model?: string;
 }
 
 export class VideoAgentError extends Error {
@@ -182,7 +194,8 @@ export const DEFAULTS = {
   NVIDIA_GENAI_BASE_URL: 'https://ai.api.nvidia.com/v1/genai',
   NVIDIA_DIRECTOR_MODEL: 'nvidia/nemotron-3.5-lightning-30b-a3b',
   NVIDIA_CRITIC_MODEL: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
-  NVIDIA_IMAGE_MODEL: 'black-forest-labs/flux.1-dev',
+  NVIDIA_IMAGE_MODEL: DEFAULT_NVIDIA_IMAGE_MODEL,
+  NVIDIA_IMAGE_FALLBACK_MODELS: DEFAULT_NVIDIA_IMAGE_FALLBACK_MODELS,
   NVIDIA_VIDEO_MODEL: 'stabilityai/stable-video-diffusion',
   NVIDIA_ANIMATE_MODEL: 'wan-ai/wan2.2-animate-2-14b',
   NVIDIA_WORLD_MODEL: 'nvidia/cosmos-1_0-diffusion-7b',
@@ -295,11 +308,16 @@ function extractUpstreamErrorDetail(rawBody: string): string {
   }
 }
 
-function buildNvidiaHttpError(status: number, rawBody: string, stage: string): VideoAgentError {
+function buildNvidiaHttpError(
+  status: number,
+  rawBody: string,
+  stage: string,
+  modelId?: string
+): VideoAgentError {
   const detail = extractUpstreamErrorDetail(rawBody);
   const stageLabels: Record<string, string> = {
     enhancing: 'Nemotron 3.5 Prompt Director',
-    keyframe: 'FLUX.1-dev keyframe rendering',
+    keyframe: `NVIDIA keyframe rendering${modelId ? ` (${modelId})` : ''}`,
     video: 'NVIDIA video synthesis',
     animate: 'Wan 2.2 character animation',
     world: 'Cosmos 1.0 world simulation',
@@ -330,6 +348,24 @@ function buildNvidiaHttpError(status: number, rawBody: string, stage: string): V
       `NVIDIA NIM credit/quota limit reached (402) during ${stageLabel}: Insufficient API credits.${detail ? ` (${detail})` : ''}`,
       402,
       'INSUFFICIENT_CREDITS',
+      stage,
+      'nvidia'
+    );
+  }
+  if (status === 404) {
+    return new VideoAgentError(
+      `NVIDIA NIM model endpoint not found (404) during ${stageLabel}${detail ? `: ${detail}` : '.'}`,
+      404,
+      'MODEL_NOT_FOUND',
+      stage,
+      'nvidia'
+    );
+  }
+  if (status === 410) {
+    return new VideoAgentError(
+      `NVIDIA NIM model endpoint retired / End-of-Life (410) during ${stageLabel}${detail ? `: ${detail}` : '.'}`,
+      410,
+      'MODEL_RETIRED',
       stage,
       'nvidia'
     );
@@ -522,6 +558,9 @@ export function getVideoAgentConfig(): VideoAgentConfig {
     process.env.NVIDIA_CRITIC_MODEL?.trim() || DEFAULTS.NVIDIA_CRITIC_MODEL;
   const nvidiaImageModel =
     process.env.NVIDIA_IMAGE_MODEL?.trim() || DEFAULTS.NVIDIA_IMAGE_MODEL;
+  const nvidiaImageFallbackModels = parseFallbackModelList(
+    process.env.NVIDIA_IMAGE_FALLBACK_MODELS
+  );
   const nvidiaVideoModel =
     process.env.NVIDIA_VIDEO_MODEL?.trim() || DEFAULTS.NVIDIA_VIDEO_MODEL;
   const nvidiaAnimateModel =
@@ -590,6 +629,7 @@ export function getVideoAgentConfig(): VideoAgentConfig {
     nvidiaDirectorModel,
     nvidiaCriticModel,
     nvidiaImageModel,
+    nvidiaImageFallbackModels,
     nvidiaVideoModel,
     nvidiaAnimateModel,
     nvidiaWorldModel,
@@ -623,7 +663,7 @@ export class VideoGenerationAgent {
     const models: VideoModelDescriptor[] = [
       {
         id: cfg.nvidiaVideoModel,
-        name: 'NVIDIA Director + FLUX.1 + SVD',
+        name: 'NVIDIA Director + FLUX + SVD',
         provider: 'nvidia',
         pipeline: 'text-to-video',
         description: `Two-stage NVIDIA GenAI pipeline: ${cfg.nvidiaImageModel} 1024×576 keyframe animated via ${cfg.nvidiaVideoModel} with Nemotron 3.5 Prompt Director`,
@@ -999,7 +1039,8 @@ export class VideoGenerationAgent {
   }
 
   /**
-   * Generates a 1024x576 keyframe via `${NVIDIA_GENAI_BASE_URL}/${NVIDIA_IMAGE_MODEL}` (FLUX.1-dev).
+   * Generates a keyframe via `${NVIDIA_GENAI_BASE_URL}/${modelId}` iterating through
+   * `[NVIDIA_IMAGE_MODEL, ...NVIDIA_IMAGE_FALLBACK_MODELS]` with automatic fallback on 410 / 404.
    */
   public async generateKeyframe(
     prompt: string,
@@ -1025,72 +1066,97 @@ export class VideoGenerationAgent {
       );
     }
 
-    const endpoint = `${cfg.nvidiaGenaiBaseUrl}/${cfg.nvidiaImageModel}`;
-    const response = await fetchWithTimeout(
-      endpoint,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({
-          prompt: prompt.trim(),
-          width: options?.width ?? 1024,
-          height: options?.height ?? 576,
-          steps: options?.steps ?? 25,
-          cfg_scale: options?.cfgScale ?? 3.5,
-          seed: options?.seed ?? 0,
-        }),
-      },
-      90_000,
-      'keyframe',
-      options?.signal
+    const candidates = getNvidiaImageModelCandidates(
+      cfg.nvidiaImageModel,
+      cfg.nvidiaImageFallbackModels
     );
 
-    if (!response.ok) {
-      const errText = await response.text();
-      throw buildNvidiaHttpError(response.status, errText, 'keyframe');
+    let lastError: VideoAgentError | null = null;
+
+    for (let i = 0; i < candidates.length; i++) {
+      const modelId = candidates[i];
+      const endpoint = `${cfg.nvidiaGenaiBaseUrl}/${modelId}`;
+      const payload = buildNvidiaKeyframePayload(modelId, prompt, options);
+
+      const response = await fetchWithTimeout(
+        endpoint,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(payload),
+        },
+        90_000,
+        'keyframe',
+        options?.signal
+      );
+
+      if (response.status === 410 || response.status === 404) {
+        const errText = await response.text();
+        lastError = buildNvidiaHttpError(response.status, errText, 'keyframe', modelId);
+        const nextModel = candidates[i + 1];
+        if (nextModel) {
+          console.warn(
+            `[VideoAgent] Keyframe model "${modelId}" returned HTTP ${response.status} (${
+              response.status === 410 ? 'Gone / End-of-Life' : 'Not Found'
+            }). Automatically falling back to "${nextModel}"...`
+          );
+          continue;
+        }
+        throw lastError;
+      }
+
+      if (!response.ok) {
+        const errText = await response.text();
+        throw buildNvidiaHttpError(response.status, errText, 'keyframe', modelId);
+      }
+
+      const data = (await response.json()) as Record<string, any>;
+      const extracted = extractKeyframeBase64(data);
+
+      if (extracted.contentFiltered) {
+        throw new VideoAgentError(
+          `NVIDIA image model (${modelId}) filtered this prompt for safety policy compliance. Please rephrase and try again.`,
+          400,
+          'CONTENT_FILTERED',
+          'keyframe',
+          'nvidia'
+        );
+      }
+
+      if (!extracted.base64) {
+        throw new VideoAgentError(
+          `NVIDIA image model (${modelId}) succeeded but did not return an image payload.`,
+          502,
+          'EMPTY_KEYFRAME_RESPONSE',
+          'keyframe',
+          'nvidia'
+        );
+      }
+
+      const mimeType = detectImageMimeType(extracted.base64);
+      const dataUri = `data:${mimeType};base64,${extracted.base64}`;
+      return { base64: extracted.base64, mimeType, dataUri, model: modelId };
     }
 
-    const data = (await response.json()) as Record<string, any>;
-    const firstArtifact = Array.isArray(data?.artifacts) ? data.artifacts[0] : undefined;
-
-    if (firstArtifact?.finishReason === 'CONTENT_FILTERED') {
-      throw new VideoAgentError(
-        'NVIDIA FLUX.1-dev filtered this prompt for safety policy compliance. Please rephrase and try again.',
-        400,
-        'CONTENT_FILTERED',
+    throw (
+      lastError ||
+      new VideoAgentError(
+        `All configured NVIDIA keyframe models failed (${candidates.join(', ')}).`,
+        410,
+        'MODEL_RETIRED',
         'keyframe',
         'nvidia'
-      );
-    }
-
-    const rawBase64: unknown =
-      firstArtifact?.base64 ||
-      data?.image ||
-      data?.data?.[0]?.b64_json ||
-      data?.b64_json;
-
-    if (typeof rawBase64 !== 'string' || !rawBase64.trim()) {
-      throw new VideoAgentError(
-        'NVIDIA FLUX.1-dev succeeded but did not return an image payload.',
-        502,
-        'EMPTY_KEYFRAME_RESPONSE',
-        'keyframe',
-        'nvidia'
-      );
-    }
-
-    const base64 = stripDataUriPrefix(rawBase64);
-    const mimeType = detectImageMimeType(base64);
-    const dataUri = `data:${mimeType};base64,${base64}`;
-    return { base64, mimeType, dataUri };
+      )
+    );
   }
 
   /**
    * Animates a base64 image via `${NVIDIA_GENAI_BASE_URL}/${NVIDIA_VIDEO_MODEL}` (Stable Video Diffusion).
+   * Compresses oversized keyframes (>180 KB) to 1024x576 JPEG before sending.
    */
   public async animateWithSvd(
     imageDataUri: string,
@@ -1104,6 +1170,7 @@ export class VideoGenerationAgent {
     const cfg = this.getConfig();
     const apiKey = (options?.apiKey ?? cfg.nvidiaApiKey).trim();
     const endpoint = `${cfg.nvidiaGenaiBaseUrl}/${cfg.nvidiaVideoModel}`;
+    const svdImageUri = await compressKeyframeForSvd(normalizeImageInput(imageDataUri));
 
     const response = await fetchWithTimeout(
       endpoint,
@@ -1115,7 +1182,7 @@ export class VideoGenerationAgent {
           Accept: 'application/json',
         },
         body: JSON.stringify({
-          image: normalizeImageInput(imageDataUri),
+          image: svdImageUri,
           cfg_scale: options?.cfgScale ?? 2.5,
           seed: options?.seed ?? 0,
         }),
@@ -1135,7 +1202,7 @@ export class VideoGenerationAgent {
   }
 
   /**
-   * Runs the two-stage Standard Text-to-Video pipeline: FLUX.1-dev (1024x576) -> Stable Video Diffusion.
+   * Runs the two-stage Standard Text-to-Video pipeline: active keyframe model -> Stable Video Diffusion.
    */
   private async runFluxPlusSvdPipeline(
     activePrompt: string,
@@ -1151,8 +1218,8 @@ export class VideoGenerationAgent {
       stageLabel: 'Rendering keyframe...',
       progress: 38,
       message: extra?.fallbackUsed
-        ? `Cosmos quota limit reached — rendering 1024×576 fallback keyframe with ${cfg.nvidiaImageModel}...`
-        : `Rendering 1024×576 keyframe with ${cfg.nvidiaImageModel}...`,
+        ? `Cosmos quota limit reached — rendering fallback keyframe with ${cfg.nvidiaImageModel}...`
+        : `Rendering keyframe with ${cfg.nvidiaImageModel}...`,
       enhancedPrompt,
       fallbackUsed: extra?.fallbackUsed,
       resolvedModel: cfg.nvidiaVideoModel,
@@ -1162,8 +1229,8 @@ export class VideoGenerationAgent {
       apiKey: cfg.nvidiaApiKey,
       width: params.width ?? 1024,
       height: params.height ?? 576,
-      steps: params.steps ?? 25,
-      cfgScale: params.cfgScale ?? 3.5,
+      steps: params.steps,
+      cfgScale: params.cfgScale,
       seed: params.seed ?? 0,
       signal: params.signal,
     });
@@ -1186,7 +1253,7 @@ export class VideoGenerationAgent {
     });
 
     const finalMessage = extra?.fallbackUsed
-      ? 'Video rendered via FLUX.1 + Stable Video Diffusion (Cosmos fallback).'
+      ? 'Video rendered via FLUX + Stable Video Diffusion (Cosmos fallback).'
       : 'NVIDIA NIM video rendering complete!';
 
     params.onProgress?.({
@@ -1301,7 +1368,7 @@ export class VideoGenerationAgent {
 
   /**
    * World / Physics Simulation pipeline: `${NVIDIA_GENAI_BASE_URL}/${NVIDIA_WORLD_MODEL}` (Cosmos 1.0).
-   * Gracefully falls back to FLUX.1-dev + Stable Video Diffusion on quota / 429 / 402 errors.
+   * Gracefully falls back to FLUX + Stable Video Diffusion on quota / 429 / 402 errors.
    */
   private async runCosmosWorldPipeline(
     activePrompt: string,

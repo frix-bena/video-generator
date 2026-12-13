@@ -2,35 +2,51 @@
  * NVIDIA NIM Video Generation & Prompt Enhancement Service
  *
  * Uses native `fetch` (no external SDKs) to call NVIDIA NIM endpoints:
- * 1. Prompt Enhancer: POST ${NVIDIA_BASE_URL}/chat/completions (nvidia/nemotron-3.5-lightning-30b-a3b)
- * 2. Keyframe Generation: POST https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-dev
- * 3. Video Animation: POST https://ai.api.nvidia.com/v1/genai/stabilityai/stable-video-diffusion
+ * 1. Prompt Enhancer: POST ${NVIDIA_INTEGRATE_BASE_URL}/chat/completions (nvidia/nemotron-3.5-lightning-30b-a3b)
+ * 2. Keyframe Generation: POST ${NVIDIA_GENAI_BASE_URL}/${modelId} (default: black-forest-labs/flux.2-klein-4b + automatic fallbacks)
+ * 3. Video Animation: POST ${NVIDIA_GENAI_BASE_URL}/stabilityai/stable-video-diffusion
  */
+
+import { spawn } from 'node:child_process';
 
 export const DEFAULT_NVIDIA_BASE_URL = 'https://integrate.api.nvidia.com/v1';
 export const DEFAULT_NVIDIA_GENAI_BASE_URL = 'https://ai.api.nvidia.com/v1/genai';
+export const DEFAULT_NVIDIA_IMAGE_MODEL = 'black-forest-labs/flux.2-klein-4b';
+export const DEFAULT_NVIDIA_IMAGE_FALLBACK_MODELS =
+  'qwen/qwen-image,black-forest-labs/flux.1-schnell';
+export const DEFAULT_NVIDIA_VIDEO_MODEL = 'stabilityai/stable-video-diffusion';
+
+export const MAX_SVD_KEYFRAME_BYTES = 180 * 1024; // 180 KB safety ceiling for inline SVD JSON payloads
+
 export const NVIDIA_NEMOTRON_MODEL =
   process.env.NVIDIA_DIRECTOR_MODEL?.trim() || 'nvidia/nemotron-3.5-lightning-30b-a3b';
+export const NVIDIA_IMAGE_MODEL_ID =
+  process.env.NVIDIA_IMAGE_MODEL?.trim() || DEFAULT_NVIDIA_IMAGE_MODEL;
 export const NVIDIA_FLUX_ENDPOINT = `${(
   process.env.NVIDIA_GENAI_BASE_URL?.trim() || DEFAULT_NVIDIA_GENAI_BASE_URL
-).replace(/\/+$/, '')}/${process.env.NVIDIA_IMAGE_MODEL?.trim() || 'black-forest-labs/flux.1-dev'}`;
+).replace(/\/+$/, '')}/${NVIDIA_IMAGE_MODEL_ID}`;
 export const NVIDIA_SVD_ENDPOINT = `${(
   process.env.NVIDIA_GENAI_BASE_URL?.trim() || DEFAULT_NVIDIA_GENAI_BASE_URL
-).replace(/\/+$/, '')}/${process.env.NVIDIA_VIDEO_MODEL?.trim() || 'stabilityai/stable-video-diffusion'}`;
+).replace(/\/+$/, '')}/${process.env.NVIDIA_VIDEO_MODEL?.trim() || DEFAULT_NVIDIA_VIDEO_MODEL}`;
 export const NVIDIA_VIDEO_MODEL_ID =
-  process.env.NVIDIA_VIDEO_MODEL?.trim() || 'stabilityai/stable-video-diffusion';
+  process.env.NVIDIA_VIDEO_MODEL?.trim() || DEFAULT_NVIDIA_VIDEO_MODEL;
 
 export type NvidiaStage = 'config' | 'prompt_enhance' | 'keyframe' | 'video';
 
 export interface NvidiaNimConfig {
   apiKey: string;
   baseUrl: string;
+  genaiBaseUrl: string;
+  imageModel: string;
+  imageFallbackModels: string[];
+  videoModel: string;
 }
 
 export interface NvidiaKeyframeResult {
   base64: string;
   mimeType: string;
   dataUri: string;
+  model?: string;
 }
 
 export interface NvidiaAnimatedVideoResult {
@@ -75,7 +91,45 @@ export class NvidiaNimError extends Error {
 }
 
 /**
- * Reads NVIDIA NIM credentials and base URL from environment variables.
+ * Parses a comma-separated fallback model list from environment variables or defaults.
+ */
+export function parseFallbackModelList(raw?: string): string[] {
+  const source = raw?.trim() || DEFAULT_NVIDIA_IMAGE_FALLBACK_MODELS;
+  return source
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Returns the deduplicated ordered list of keyframe image models to try:
+ * [NVIDIA_IMAGE_MODEL, ...NVIDIA_IMAGE_FALLBACK_MODELS]
+ */
+export function getNvidiaImageModelCandidates(
+  primaryOverride?: string,
+  fallbacksOverride?: string[]
+): string[] {
+  const primary =
+    primaryOverride?.trim() ||
+    process.env.NVIDIA_IMAGE_MODEL?.trim() ||
+    DEFAULT_NVIDIA_IMAGE_MODEL;
+  const fallbacks =
+    fallbacksOverride ?? parseFallbackModelList(process.env.NVIDIA_IMAGE_FALLBACK_MODELS);
+
+  const seen = new Set<string>();
+  const candidates: string[] = [];
+  for (const modelId of [primary, ...fallbacks]) {
+    const clean = modelId.trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      candidates.push(clean);
+    }
+  }
+  return candidates;
+}
+
+/**
+ * Reads NVIDIA NIM credentials and URLs dynamically from environment variables.
  */
 export function getNvidiaConfig(): NvidiaNimConfig {
   const apiKey = process.env.NVIDIA_API_KEY?.trim() || '';
@@ -84,7 +138,21 @@ export function getNvidiaConfig(): NvidiaNimConfig {
     process.env.NVIDIA_BASE_URL?.trim() ||
     DEFAULT_NVIDIA_BASE_URL;
   const baseUrl = rawBaseUrl.replace(/\/+$/, '');
-  return { apiKey, baseUrl };
+  const genaiBaseUrl = (
+    process.env.NVIDIA_GENAI_BASE_URL?.trim() || DEFAULT_NVIDIA_GENAI_BASE_URL
+  ).replace(/\/+$/, '');
+  const imageModel = process.env.NVIDIA_IMAGE_MODEL?.trim() || DEFAULT_NVIDIA_IMAGE_MODEL;
+  const imageFallbackModels = parseFallbackModelList(process.env.NVIDIA_IMAGE_FALLBACK_MODELS);
+  const videoModel = process.env.NVIDIA_VIDEO_MODEL?.trim() || DEFAULT_NVIDIA_VIDEO_MODEL;
+
+  return {
+    apiKey,
+    baseUrl,
+    genaiBaseUrl,
+    imageModel,
+    imageFallbackModels,
+    videoModel,
+  };
 }
 
 /**
@@ -138,13 +206,18 @@ function extractUpstreamErrorDetail(rawBody: string): string {
 /**
  * Maps upstream NVIDIA HTTP error responses to clear, actionable HTTP errors.
  */
-function buildNvidiaHttpError(status: number, rawBody: string, stage: NvidiaStage): NvidiaNimError {
+function buildNvidiaHttpError(
+  status: number,
+  rawBody: string,
+  stage: NvidiaStage,
+  modelId?: string
+): NvidiaNimError {
   const detail = extractUpstreamErrorDetail(rawBody);
   const stageLabel =
     stage === 'prompt_enhance'
       ? 'Nemotron prompt enhancement'
       : stage === 'keyframe'
-      ? 'FLUX.1-dev keyframe generation'
+      ? `NVIDIA keyframe generation${modelId ? ` (${modelId})` : ''}`
       : stage === 'video'
       ? 'Stable Video Diffusion animation'
       : 'NVIDIA NIM configuration';
@@ -172,6 +245,24 @@ function buildNvidiaHttpError(status: number, rawBody: string, stage: NvidiaStag
       `NVIDIA NIM credit limit reached (402) during ${stageLabel}: Your account has insufficient API credits. Top up credits or check your account quota at https://build.nvidia.com.`,
       402,
       'INSUFFICIENT_CREDITS',
+      stage
+    );
+  }
+
+  if (status === 404) {
+    return new NvidiaNimError(
+      `NVIDIA NIM model endpoint not found (404) during ${stageLabel}${detail ? `: ${detail}` : '.'}`,
+      404,
+      'MODEL_NOT_FOUND',
+      stage
+    );
+  }
+
+  if (status === 410) {
+    return new NvidiaNimError(
+      `NVIDIA NIM model endpoint retired / End-of-Life (410) during ${stageLabel}${detail ? `: ${detail}` : '.'}`,
+      410,
+      'MODEL_RETIRED',
       stage
     );
   }
@@ -249,7 +340,7 @@ async function fetchWithTimeout(
         stage === 'prompt_enhance'
           ? 'Nemotron prompt enhancement'
           : stage === 'keyframe'
-          ? 'FLUX.1-dev keyframe generation'
+          ? 'NVIDIA keyframe generation'
           : 'Stable Video Diffusion animation';
       throw new NvidiaNimError(
         `NVIDIA NIM upstream request timed out after ${Math.round(timeoutMs / 1000)}s during ${stageLabel}. Please try again.`,
@@ -281,7 +372,7 @@ async function fetchWithTimeout(
 /**
  * Detects image MIME type from a base64 payload prefix.
  */
-function detectImageMimeType(base64: string): string {
+export function detectImageMimeType(base64: string): string {
   if (base64.startsWith('/9j/')) return 'image/jpeg';
   if (base64.startsWith('iVBOR')) return 'image/png';
   if (base64.startsWith('UklGR')) return 'image/webp';
@@ -291,13 +382,373 @@ function detectImageMimeType(base64: string): string {
 /**
  * Strips any existing data URI header and whitespace from a base64 string.
  */
-function stripDataUriPrefix(raw: string): string {
+export function stripDataUriPrefix(raw: string): string {
   const trimmed = raw.trim();
   const commaIdx = trimmed.indexOf(',');
   if (trimmed.startsWith('data:') && commaIdx !== -1) {
     return trimmed.slice(commaIdx + 1).trim();
   }
   return trimmed;
+}
+
+/**
+ * Builds a model-compatible request body for NVIDIA GenAI image generation endpoints.
+ */
+export function buildNvidiaKeyframePayload(
+  modelId: string,
+  prompt: string,
+  options?: {
+    width?: number;
+    height?: number;
+    steps?: number;
+    cfgScale?: number;
+    seed?: number;
+  }
+): Record<string, unknown> {
+  const normalizedModel = modelId.toLowerCase();
+  const cleanPrompt = prompt.trim();
+  const seed = options?.seed ?? 0;
+
+  // FLUX.2-klein-4b uses fast 1-4 step distillation and supports 64px-aligned dimensions (768..1344)
+  if (normalizedModel.includes('flux.2-klein')) {
+    const requestedWidth = options?.width ?? 1024;
+    const requestedHeight = options?.height ?? 576;
+    const aspect = requestedWidth / Math.max(1, requestedHeight);
+    // Keep 16:9 framing within flux.2-klein's supported [768..1344] range (1344x768 is ~16:9)
+    const width = aspect > 1.2 ? 1344 : Math.min(1344, Math.max(768, Math.round(requestedWidth / 64) * 64));
+    const height = aspect > 1.2 ? 768 : Math.min(1344, Math.max(768, Math.round(requestedHeight / 64) * 64));
+    const steps = Math.min(4, Math.max(1, options?.steps ?? 4));
+    return {
+      prompt: cleanPrompt,
+      width,
+      height,
+      steps,
+      seed,
+    };
+  }
+
+  // FLUX.1-schnell uses 1-4 steps and does not accept cfg_scale
+  if (normalizedModel.includes('flux.1-schnell')) {
+    const steps = Math.min(4, Math.max(1, options?.steps ?? 4));
+    return {
+      prompt: cleanPrompt,
+      width: options?.width ?? 1024,
+      height: options?.height ?? 576,
+      steps,
+      seed,
+    };
+  }
+
+  // Qwen-Image and general NVIDIA GenAI text-to-image endpoints
+  if (normalizedModel.includes('qwen')) {
+    return {
+      prompt: cleanPrompt,
+      width: options?.width ?? 1024,
+      height: options?.height ?? 576,
+      steps: options?.steps ?? 30,
+      cfg_scale: options?.cfgScale ?? 4.0,
+      seed,
+    };
+  }
+
+  return {
+    prompt: cleanPrompt,
+    width: options?.width ?? 1024,
+    height: options?.height ?? 576,
+    steps: options?.steps ?? 25,
+    cfg_scale: options?.cfgScale ?? 3.5,
+    seed,
+  };
+}
+
+/**
+ * Extracts raw base64 image data across different NVIDIA GenAI response JSON shapes:
+ * - `artifacts[0].base64`
+ * - `data[0].b64_json`
+ * - `image` (string or `{ base64, b64_json }`)
+ * - `images[0]` (string or `{ base64, b64_json }`)
+ * - `b64_json`
+ */
+export function extractKeyframeBase64(
+  data: Record<string, any>
+): { base64?: string; contentFiltered: boolean } {
+  const firstArtifact = Array.isArray(data?.artifacts) ? data.artifacts[0] : undefined;
+  const firstDataItem = Array.isArray(data?.data) ? data.data[0] : undefined;
+  const firstImageItem = Array.isArray(data?.images) ? data.images[0] : undefined;
+
+  if (
+    firstArtifact?.finishReason === 'CONTENT_FILTERED' ||
+    firstDataItem?.finishReason === 'CONTENT_FILTERED'
+  ) {
+    return { contentFiltered: true };
+  }
+
+  const imageField =
+    typeof data?.image === 'string'
+      ? data.image
+      : data?.image && typeof data.image === 'object'
+      ? data.image.base64 || data.image.b64_json
+      : undefined;
+
+  const imagesField =
+    typeof firstImageItem === 'string'
+      ? firstImageItem
+      : firstImageItem && typeof firstImageItem === 'object'
+      ? firstImageItem.base64 || firstImageItem.b64_json
+      : undefined;
+
+  const rawBase64: unknown =
+    firstArtifact?.base64 ||
+    firstDataItem?.b64_json ||
+    imageField ||
+    firstArtifact?.image ||
+    firstDataItem?.base64 ||
+    imagesField ||
+    data?.b64_json;
+
+  if (typeof rawBase64 !== 'string' || !rawBase64.trim()) {
+    return { contentFiltered: false };
+  }
+
+  return {
+    base64: stripDataUriPrefix(rawBase64),
+    contentFiltered: false,
+  };
+}
+
+/**
+ * Runs an external CLI encoder (`ffmpeg` or ImageMagick `convert`) over stdin/stdout buffers.
+ */
+function runBufferEncoder(command: string, args: string[], inputBuffer: Buffer): Promise<Buffer | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: Buffer | null) => {
+      if (!settled) {
+        settled = true;
+        resolve(result);
+      }
+    };
+
+    try {
+      const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+      const stdoutChunks: Buffer[] = [];
+
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        finish(null);
+      }, 15_000);
+
+      child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
+      child.on('error', () => {
+        clearTimeout(timer);
+        finish(null);
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code === 0 && stdoutChunks.length > 0) {
+          finish(Buffer.concat(stdoutChunks));
+        } else {
+          finish(null);
+        }
+      });
+
+      child.stdin.on('error', () => {
+        // Ignore EPIPE when the child exits early
+      });
+      child.stdin.end(inputBuffer);
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+/**
+ * Compresses and resizes an image buffer to JPEG at the specified dimensions and quality.
+ * Prefers `sharp` if installed, falling back to `ffmpeg` or ImageMagick `convert`.
+ */
+async function encodeJpegBuffer(
+  inputBuffer: Buffer,
+  width: number,
+  height: number,
+  quality: number
+): Promise<Buffer | null> {
+  // 1. Try `sharp` dynamically if installed
+  try {
+    const sharpModuleName = 'sharp';
+    const sharpMod = (await import(sharpModuleName)) as {
+      default?: (input: Buffer) => {
+        resize: (
+          w: number,
+          h: number,
+          opts: { fit: string; position: string }
+        ) => {
+          jpeg: (opts: { quality: number; mozjpeg?: boolean }) => {
+            toBuffer: () => Promise<Buffer>;
+          };
+        };
+      };
+    };
+    const sharpFn = sharpMod?.default;
+    if (typeof sharpFn === 'function') {
+      return await sharpFn(inputBuffer)
+        .resize(width, height, { fit: 'cover', position: 'centre' })
+        .jpeg({ quality, mozjpeg: true })
+        .toBuffer();
+    }
+  } catch {
+    // sharp is optional; fall through to buffer CLI helpers
+  }
+
+  // 2. Fallback to `ffmpeg` (stdin -> stdout MJPEG single frame, zero temp files)
+  const qscale =
+    quality >= 80 ? 4 : quality >= 70 ? 6 : quality >= 60 ? 9 : quality >= 50 ? 12 : 16;
+  const ffmpegBuffer = await runBufferEncoder(
+    'ffmpeg',
+    [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-i',
+      'pipe:0',
+      '-vf',
+      `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height}`,
+      '-frames:v',
+      '1',
+      '-q:v',
+      String(qscale),
+      '-f',
+      'image2pipe',
+      '-vcodec',
+      'mjpeg',
+      'pipe:1',
+    ],
+    inputBuffer
+  );
+  if (ffmpegBuffer && ffmpegBuffer.length > 0) {
+    return ffmpegBuffer;
+  }
+
+  // 3. Fallback to ImageMagick `convert`
+  const convertBuffer = await runBufferEncoder(
+    'convert',
+    [
+      '-',
+      '-resize',
+      `${width}x${height}^`,
+      '-gravity',
+      'center',
+      '-extent',
+      `${width}x${height}`,
+      '-strip',
+      '-quality',
+      String(quality),
+      'jpeg:-',
+    ],
+    inputBuffer
+  );
+  if (convertBuffer && convertBuffer.length > 0) {
+    return convertBuffer;
+  }
+
+  return null;
+}
+
+/**
+ * Ensures an inline image data URI is compatible with NVIDIA's hosted
+ * `stabilityai/stable-video-diffusion` endpoint (inline JPEG/PNG data URI under ~200 KB).
+ *
+ * If the image payload exceeds `maxBytes` (default 180 KB), compresses and resizes it to
+ * `1024x576` JPEG (starting at quality 80 and stepping down if needed to stay under limit).
+ */
+export async function compressKeyframeForSvd(
+  imageDataUri: string,
+  options?: {
+    maxBytes?: number;
+    targetWidth?: number;
+    targetHeight?: number;
+    initialQuality?: number;
+  }
+): Promise<string> {
+  const trimmed = imageDataUri.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+
+  const maxBytes = options?.maxBytes ?? MAX_SVD_KEYFRAME_BYTES;
+  const targetWidth = options?.targetWidth ?? 1024;
+  const targetHeight = options?.targetHeight ?? 576;
+  const initialQuality = options?.initialQuality ?? 80;
+
+  const cleanBase64 = stripDataUriPrefix(trimmed);
+  const originalMime = detectImageMimeType(cleanBase64);
+  const normalizedDataUri = `data:${originalMime};base64,${cleanBase64}`;
+  const rawBuffer = Buffer.from(cleanBase64, 'base64');
+  const dataUriBytes = Buffer.byteLength(normalizedDataUri, 'utf8');
+
+  // If already JPEG/PNG and safely under the 180 KB threshold, return as-is
+  if (
+    dataUriBytes <= maxBytes &&
+    rawBuffer.length <= maxBytes &&
+    (originalMime === 'image/jpeg' || originalMime === 'image/png')
+  ) {
+    return normalizedDataUri;
+  }
+
+  console.log(
+    `[NVIDIA NIM] Keyframe payload is ${Math.round(dataUriBytes / 1024)} KB (raw ${Math.round(
+      rawBuffer.length / 1024
+    )} KB, ${originalMime}); compressing to ${targetWidth}x${targetHeight} JPEG for Stable Video Diffusion...`
+  );
+
+  const attempts: Array<{ width: number; height: number; quality: number }> = [
+    { width: targetWidth, height: targetHeight, quality: initialQuality },
+    { width: targetWidth, height: targetHeight, quality: 70 },
+    { width: targetWidth, height: targetHeight, quality: 60 },
+    { width: targetWidth, height: targetHeight, quality: 50 },
+    { width: 896, height: 504, quality: 55 },
+    { width: 768, height: 432, quality: 45 },
+  ];
+
+  let smallestDataUri: string | null = null;
+  let smallestBytes = Infinity;
+
+  for (const attempt of attempts) {
+    const encoded = await encodeJpegBuffer(rawBuffer, attempt.width, attempt.height, attempt.quality);
+    if (!encoded) {
+      break;
+    }
+
+    const candidateUri = `data:image/jpeg;base64,${encoded.toString('base64')}`;
+    const candidateBytes = Buffer.byteLength(candidateUri, 'utf8');
+
+    if (candidateBytes < smallestBytes) {
+      smallestBytes = candidateBytes;
+      smallestDataUri = candidateUri;
+    }
+
+    if (candidateBytes <= maxBytes) {
+      console.log(
+        `[NVIDIA NIM] Compressed keyframe to ${attempt.width}x${attempt.height} JPEG (q=${attempt.quality}, data URI ${Math.round(
+          candidateBytes / 1024
+        )} KB, raw ${Math.round(encoded.length / 1024)} KB).`
+      );
+      return candidateUri;
+    }
+  }
+
+  if (smallestDataUri) {
+    console.warn(
+      `[NVIDIA NIM] Using best-effort compressed keyframe JPEG (${Math.round(
+        smallestBytes / 1024
+      )} KB data URI).`
+    );
+    return smallestDataUri;
+  }
+
+  console.warn(
+    '[NVIDIA NIM] Unable to compress oversized keyframe (neither sharp, ffmpeg, nor convert available); sending original payload.'
+  );
+  return normalizedDataUri;
 }
 
 /**
@@ -310,6 +761,8 @@ export async function enhancePromptWithNemotron(
 ): Promise<string> {
   const apiKey = requireNvidiaApiKey(options?.apiKey);
   const baseUrl = (options?.baseUrl || getNvidiaConfig().baseUrl).replace(/\/+$/, '');
+  const directorModel =
+    process.env.NVIDIA_DIRECTOR_MODEL?.trim() || NVIDIA_NEMOTRON_MODEL;
   const endpoint = `${baseUrl}/chat/completions`;
 
   const response = await fetchWithTimeout(
@@ -322,7 +775,7 @@ export async function enhancePromptWithNemotron(
         'Accept': 'application/json',
       },
       body: JSON.stringify({
-        model: NVIDIA_NEMOTRON_MODEL,
+        model: directorModel,
         messages: [
           {
             role: 'system',
@@ -360,8 +813,9 @@ export async function enhancePromptWithNemotron(
 }
 
 /**
- * 2A. Keyframe Generation via NVIDIA GenAI FLUX.1-dev
- * Produces a 1024x576 starting frame from the text prompt.
+ * 2A. Keyframe Generation via NVIDIA GenAI Image Models with Automatic Fallback
+ * Iterates through [NVIDIA_IMAGE_MODEL, ...NVIDIA_IMAGE_FALLBACK_MODELS], automatically
+ * falling back on HTTP 410 (Gone / End-of-Life) or 404 (Not Found).
  */
 export async function generateKeyframeWithFlux(
   prompt: string,
@@ -376,72 +830,93 @@ export async function generateKeyframeWithFlux(
   }
 ): Promise<NvidiaKeyframeResult> {
   const apiKey = requireNvidiaApiKey(options?.apiKey);
+  const { genaiBaseUrl } = getNvidiaConfig();
+  const candidates = getNvidiaImageModelCandidates();
 
-  const response = await fetchWithTimeout(
-    NVIDIA_FLUX_ENDPOINT,
-    {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
+  let lastError: NvidiaNimError | null = null;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const modelId = candidates[i];
+    const endpoint = `${genaiBaseUrl}/${modelId}`;
+    const payload = buildNvidiaKeyframePayload(modelId, prompt, options);
+
+    const response = await fetchWithTimeout(
+      endpoint,
+      {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+        },
+        body: JSON.stringify(payload),
       },
-      body: JSON.stringify({
-        prompt: prompt.trim(),
-        width: options?.width ?? 1024,
-        height: options?.height ?? 576,
-        steps: options?.steps ?? 25,
-        cfg_scale: options?.cfgScale ?? 3.5,
-        seed: options?.seed ?? 0,
-      }),
-    },
-    90_000,
-    'keyframe',
-    options?.signal
+      90_000,
+      'keyframe',
+      options?.signal
+    );
+
+    if (response.status === 410 || response.status === 404) {
+      const errText = await response.text();
+      lastError = buildNvidiaHttpError(response.status, errText, 'keyframe', modelId);
+      const nextModel = candidates[i + 1];
+      if (nextModel) {
+        console.warn(
+          `[NVIDIA NIM] Keyframe model "${modelId}" returned HTTP ${response.status} (${
+            response.status === 410 ? 'Gone / End-of-Life' : 'Not Found'
+          }). Automatically falling back to "${nextModel}"...`
+        );
+        continue;
+      }
+      throw lastError;
+    }
+
+    if (!response.ok) {
+      const errText = await response.text();
+      throw buildNvidiaHttpError(response.status, errText, 'keyframe', modelId);
+    }
+
+    const data = (await response.json()) as Record<string, any>;
+    const extracted = extractKeyframeBase64(data);
+
+    if (extracted.contentFiltered) {
+      throw new NvidiaNimError(
+        `NVIDIA image model (${modelId}) filtered this prompt for safety policy compliance. Please rephrase your prompt and try again.`,
+        400,
+        'CONTENT_FILTERED',
+        'keyframe'
+      );
+    }
+
+    if (!extracted.base64) {
+      throw new NvidiaNimError(
+        `NVIDIA image model (${modelId}) succeeded but did not return an image payload.`,
+        502,
+        'EMPTY_KEYFRAME_RESPONSE',
+        'keyframe'
+      );
+    }
+
+    const mimeType = detectImageMimeType(extracted.base64);
+    const dataUri = `data:${mimeType};base64,${extracted.base64}`;
+
+    return { base64: extracted.base64, mimeType, dataUri, model: modelId };
+  }
+
+  throw (
+    lastError ||
+    new NvidiaNimError(
+      `All configured NVIDIA keyframe models failed (${candidates.join(', ')}).`,
+      410,
+      'MODEL_RETIRED',
+      'keyframe'
+    )
   );
-
-  if (!response.ok) {
-    const errText = await response.text();
-    throw buildNvidiaHttpError(response.status, errText, 'keyframe');
-  }
-
-  const data = (await response.json()) as Record<string, any>;
-  const firstArtifact = Array.isArray(data?.artifacts) ? data.artifacts[0] : undefined;
-
-  if (firstArtifact?.finishReason === 'CONTENT_FILTERED') {
-    throw new NvidiaNimError(
-      'NVIDIA FLUX.1-dev filtered this prompt for safety policy compliance. Please rephrase your prompt and try again.',
-      400,
-      'CONTENT_FILTERED',
-      'keyframe'
-    );
-  }
-
-  const rawBase64: unknown =
-    firstArtifact?.base64 ||
-    data?.image ||
-    data?.data?.[0]?.b64_json ||
-    data?.b64_json;
-
-  if (typeof rawBase64 !== 'string' || !rawBase64.trim()) {
-    throw new NvidiaNimError(
-      'NVIDIA FLUX.1-dev succeeded but did not return an image payload.',
-      502,
-      'EMPTY_KEYFRAME_RESPONSE',
-      'keyframe'
-    );
-  }
-
-  const base64 = stripDataUriPrefix(rawBase64);
-  const mimeType = detectImageMimeType(base64);
-  const dataUri = `data:${mimeType};base64,${base64}`;
-
-  return { base64, mimeType, dataUri };
 }
 
 /**
  * 2B. Video Animation via NVIDIA GenAI Stable Video Diffusion
- * Animates the generated keyframe image data URI into a video clip.
+ * Compresses oversized keyframes (<180 KB JPEG) and animates into a video clip.
  */
 export async function animateKeyframeWithSvd(
   imageDataUri: string,
@@ -453,9 +928,13 @@ export async function animateKeyframeWithSvd(
   }
 ): Promise<NvidiaAnimatedVideoResult> {
   const apiKey = requireNvidiaApiKey(options?.apiKey);
+  const { genaiBaseUrl, videoModel } = getNvidiaConfig();
+  const endpoint = `${genaiBaseUrl}/${videoModel}`;
+
+  const svdImageUri = await compressKeyframeForSvd(imageDataUri);
 
   const response = await fetchWithTimeout(
-    NVIDIA_SVD_ENDPOINT,
+    endpoint,
     {
       method: 'POST',
       headers: {
@@ -464,7 +943,7 @@ export async function animateKeyframeWithSvd(
         'Accept': 'application/json',
       },
       body: JSON.stringify({
-        image: imageDataUri,
+        image: svdImageUri,
         cfg_scale: options?.cfgScale ?? 2.5,
         seed: options?.seed ?? 0,
       }),
@@ -531,12 +1010,13 @@ export async function animateKeyframeWithSvd(
 
 /**
  * Full Text-to-Video Pipeline via NVIDIA NIM:
- * (Optional) Nemotron prompt enhancement -> FLUX.1-dev keyframe -> Stable Video Diffusion clip.
+ * (Optional) Nemotron prompt enhancement -> Active keyframe model -> Stable Video Diffusion clip.
  */
 export async function generateVideoWithNvidiaNim(
   params: NvidiaVideoPipelineParams
 ): Promise<NvidiaVideoPipelineResult> {
   const apiKey = requireNvidiaApiKey();
+  const cfg = getNvidiaConfig();
   const originalPrompt = params.prompt.trim();
   let activePrompt = originalPrompt;
   let enhancedPrompt: string | undefined;
@@ -574,10 +1054,10 @@ export async function generateVideoWithNvidiaNim(
     }
   }
 
-  // Step A: Keyframe generation with FLUX.1-dev (1024x576, 25 steps)
+  // Step A: Keyframe generation with configured active image model + fallbacks
   params.onProgress?.({
     progress: 35,
-    message: 'Generating 1024×576 keyframe with NVIDIA FLUX.1-dev...',
+    message: `Generating keyframe with ${cfg.imageModel}...`,
     enhancedPrompt,
   });
 
@@ -585,8 +1065,8 @@ export async function generateVideoWithNvidiaNim(
     apiKey,
     width: params.width ?? 1024,
     height: params.height ?? 576,
-    steps: params.steps ?? 25,
-    cfgScale: params.cfgScale ?? 3.5,
+    steps: params.steps,
+    cfgScale: params.cfgScale,
     seed: params.seed ?? 0,
     signal: params.signal,
   });
@@ -594,7 +1074,7 @@ export async function generateVideoWithNvidiaNim(
   // Step B: Animate keyframe with Stable Video Diffusion
   params.onProgress?.({
     progress: 70,
-    message: 'Animating keyframe with NVIDIA Stable Video Diffusion...',
+    message: `Animating keyframe with ${cfg.videoModel}...`,
     enhancedPrompt,
   });
 
@@ -613,7 +1093,7 @@ export async function generateVideoWithNvidiaNim(
 
   return {
     provider: 'nvidia',
-    model: NVIDIA_VIDEO_MODEL_ID,
+    model: cfg.videoModel,
     prompt: originalPrompt,
     enhancedPrompt,
     videoUrl: animated.videoUrl,
