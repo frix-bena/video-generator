@@ -17,7 +17,16 @@ process.on('uncaughtException', (err) => {
 
 const app = express();
 
-app.use(cors());
+const corsOptions: cors.CorsOptions = {
+  origin: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Range'],
+  credentials: true,
+  optionsSuccessStatus: 204,
+};
+
+app.use(cors(corsOptions));
+app.options('/{*splat}', cors(corsOptions));
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
@@ -163,10 +172,10 @@ app.use(
   }
 );
 
-const server = app.listen(env.port, () => {
+const server = app.listen(env.port, '0.0.0.0', () => {
   const health = getProviderHealth();
-  console.log(`[${health.appName}] Server online at http://localhost:${env.port}`);
-  console.log(`[${health.appName}] API v2 Base: http://localhost:${env.port}/api/v2`);
+  console.log(`[${health.appName}] Server online at http://0.0.0.0:${env.port} (http://127.0.0.1:${env.port})`);
+  console.log(`[${health.appName}] API v2 Base: http://127.0.0.1:${env.port}/api/v2`);
   console.log(`[${health.appName}] Outputs Dir: ${env.outputDir} (Range streaming enabled)`);
   console.log(
     `[${health.appName}] NVIDIA NIM Configured: ${health.nvidia.configured} (${health.nvidia.keyPreview})`

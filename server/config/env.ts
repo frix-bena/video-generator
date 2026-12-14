@@ -5,6 +5,116 @@ import { execFileSync } from 'node:child_process';
 
 dotenv.config();
 
+export interface RuntimeBackendSettings {
+  comfyuiUrl?: string;
+  hfToken?: string;
+  falKey?: string;
+  replicateToken?: string;
+}
+
+const RUNTIME_BACKEND_FIELD_MAP: ReadonlyArray<{
+  field: keyof RuntimeBackendSettings;
+  envKey: 'COMFYUI_URL' | 'HF_TOKEN' | 'FAL_KEY' | 'REPLICATE_API_TOKEN';
+  stripTrailingSlashes?: boolean;
+}> = [
+  { field: 'comfyuiUrl', envKey: 'COMFYUI_URL', stripTrailingSlashes: true },
+  { field: 'hfToken', envKey: 'HF_TOKEN' },
+  { field: 'falKey', envKey: 'FAL_KEY' },
+  { field: 'replicateToken', envKey: 'REPLICATE_API_TOKEN' },
+];
+
+function sanitizeRuntimeSetting(raw: unknown, stripTrailingSlashes = false): string {
+  const cleaned = String(raw ?? '')
+    .replace(/[\r\n\0]+/g, '')
+    .trim();
+  return stripTrailingSlashes ? cleaned.replace(/\/+$/, '') : cleaned;
+}
+
+export function getBackendsConfigPath(): string {
+  const outputDir = path.resolve(process.cwd(), process.env.OUTPUT_DIR?.trim() || './outputs');
+  return path.join(outputDir, 'backends.json');
+}
+
+function readBackendsJsonFile(filePath: string): Record<string, unknown> {
+  if (!fs.existsSync(filePath)) return {};
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch (err) {
+    console.warn(`[Cinegen Studio] Ignoring invalid JSON in ${filePath}:`, err);
+    return {};
+  }
+}
+
+/**
+ * Merges any non-empty runtime backend keys from outputs/backends.json into process.env.
+ * Never modifies NVIDIA_API_KEY (which remains untouched in .env).
+ */
+export function loadRuntimeBackendsConfig(): void {
+  const filePath = getBackendsConfigPath();
+  const data = readBackendsJsonFile(filePath);
+  for (const { field, envKey, stripTrailingSlashes } of RUNTIME_BACKEND_FIELD_MAP) {
+    const raw = data[field] !== undefined ? data[field] : data[envKey];
+    if (typeof raw !== 'string') continue;
+    const val = sanitizeRuntimeSetting(raw, stripTrailingSlashes);
+    if (val) {
+      process.env[envKey] = val;
+    }
+  }
+}
+
+/**
+ * Persists runtime backend keys to outputs/backends.json and updates process.env in memory.
+ * Never writes to .env during live HTTP requests (which would trigger dev server restarts).
+ */
+export function saveRuntimeBackendsConfig(updates: {
+  comfyuiUrl?: unknown;
+  hfToken?: unknown;
+  falKey?: unknown;
+  replicateToken?: unknown;
+}): { updatedKeys: string[]; filePath: string } {
+  const filePath = getBackendsConfigPath();
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+
+  const existing = readBackendsJsonFile(filePath);
+  const next: RuntimeBackendSettings = {};
+  for (const { field, envKey, stripTrailingSlashes } of RUNTIME_BACKEND_FIELD_MAP) {
+    const prevRaw = existing[field] !== undefined ? existing[field] : existing[envKey];
+    if (typeof prevRaw === 'string') {
+      const cleanedPrev = sanitizeRuntimeSetting(prevRaw, stripTrailingSlashes);
+      if (cleanedPrev) {
+        next[field] = cleanedPrev;
+      }
+    }
+  }
+
+  const updatedKeys: string[] = [];
+  for (const { field, envKey, stripTrailingSlashes } of RUNTIME_BACKEND_FIELD_MAP) {
+    if (updates[field] === undefined) continue;
+    const val = sanitizeRuntimeSetting(updates[field], stripTrailingSlashes);
+    if (val) {
+      next[field] = val;
+    } else {
+      delete next[field];
+    }
+    process.env[envKey] = val;
+    updatedKeys.push(envKey);
+  }
+
+  if (updatedKeys.length > 0) {
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  }
+
+  return { updatedKeys, filePath };
+}
+
+loadRuntimeBackendsConfig();
+
 export type AspectRatioKey = '16:9' | '9:16' | '4:3' | '3:4' | '1:1' | '2:3' | '3:2' | '21:9';
 export type ResolutionKey = '360p' | '540p' | '720p' | '1080p' | '4K';
 

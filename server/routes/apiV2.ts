@@ -3,7 +3,12 @@ import multer from 'multer';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { getEnv, getProviderHealthAsync, resetComfyProbeCache } from '../config/env.ts';
+import {
+  getEnv,
+  getProviderHealthAsync,
+  resetComfyProbeCache,
+  saveRuntimeBackendsConfig,
+} from '../config/env.ts';
 import {
   type CameraMovement,
   type TransitionType,
@@ -133,64 +138,6 @@ function parseAllowStaticFallback(body: Record<string, unknown>): boolean {
   return parseBool(raw, getEnv().allowStaticFfmpegFallback);
 }
 
-function sanitizeEnvValue(raw: unknown): string {
-  return String(raw ?? '')
-    .replace(/[\r\n\0]+/g, '')
-    .trim();
-}
-
-function updateEnvFileInPlace(updates: Record<string, string>): string[] {
-  // Explicitly disallow ever touching NVIDIA_API_KEY via this helper
-  const ALLOWED_KEYS = new Set(['COMFYUI_URL', 'HF_TOKEN', 'FAL_KEY', 'REPLICATE_API_TOKEN']);
-  const filteredEntries = Object.entries(updates).filter(([k]) => ALLOWED_KEYS.has(k));
-  if (filteredEntries.length === 0) return [];
-
-  const envPath = path.resolve(process.cwd(), '.env');
-  const existingContent = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
-  const rawLines = existingContent.split(/\r?\n/);
-
-  const remaining = new Map<string, string>(filteredEntries);
-  const seen = new Set<string>();
-  const outLines: string[] = [];
-
-  for (const line of rawLines) {
-    const match = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line);
-    if (match) {
-      const key = match[1];
-      if (remaining.has(key)) {
-        if (!seen.has(key)) {
-          outLines.push(`${key}=${remaining.get(key)}`);
-          seen.add(key);
-        }
-        // Skip duplicate occurrences of updated keys
-        continue;
-      }
-    }
-    outLines.push(line);
-  }
-
-  // Append any newly added keys that were not present in .env yet
-  for (const [key, val] of remaining.entries()) {
-    if (!seen.has(key)) {
-      if (outLines.length > 0 && outLines[outLines.length - 1] !== '') {
-        outLines.push('');
-      }
-      outLines.push(`${key}=${val}`);
-      seen.add(key);
-    }
-  }
-
-  const finalText = `${outLines.join('\n').replace(/\n+$/, '')}\n`;
-  fs.writeFileSync(envPath, finalText, 'utf8');
-
-  // Update process.env live in memory (no server restart needed)
-  for (const [key, val] of remaining.entries()) {
-    process.env[key] = val;
-  }
-
-  return Array.from(remaining.keys());
-}
-
 function sendJobResponse(req: Request, res: Response, job: StudioJob): void {
   if (job.status === 'failed') {
     const errMsg = job.error || 'Studio render pipeline failed';
@@ -304,21 +251,12 @@ export function createApiV2Router(): express.Router {
       replicateToken?: unknown;
     };
 
-    const updates: Record<string, string> = {};
-    if (body.comfyuiUrl !== undefined) {
-      updates.COMFYUI_URL = sanitizeEnvValue(body.comfyuiUrl).replace(/\/+$/, '');
-    }
-    if (body.hfToken !== undefined) {
-      updates.HF_TOKEN = sanitizeEnvValue(body.hfToken);
-    }
-    if (body.falKey !== undefined) {
-      updates.FAL_KEY = sanitizeEnvValue(body.falKey);
-    }
-    if (body.replicateToken !== undefined) {
-      updates.REPLICATE_API_TOKEN = sanitizeEnvValue(body.replicateToken);
-    }
-
-    const updatedKeys = updateEnvFileInPlace(updates);
+    const { updatedKeys } = saveRuntimeBackendsConfig({
+      comfyuiUrl: body.comfyuiUrl,
+      hfToken: body.hfToken,
+      falKey: body.falKey,
+      replicateToken: body.replicateToken,
+    });
     if (updatedKeys.includes('COMFYUI_URL')) {
       resetComfyProbeCache();
     }

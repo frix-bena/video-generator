@@ -169,7 +169,7 @@ export const BackendsModal: React.FC = () => {
                 Backends &amp; Keys
               </div>
               <div className="cg-small">
-                Live video diffusion router — updates <code>.env</code> in place with zero restart
+                Live video diffusion router — persists to <code>outputs/backends.json</code> with zero restart
               </div>
             </div>
           </div>
