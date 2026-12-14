@@ -2,20 +2,23 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { Client, handle_file } from '@gradio/client';
-import { getEnv, resolveVideoDimensions } from '../config/env.ts';
+import { getEnv } from '../config/env.ts';
 import {
+  type SpeedMode,
   type VideoRestyleKey,
-  applyVideoRestyle,
   extractVideoFrames,
   filePathToOutputUrl,
-  generateProceduralSfx,
   makeOutputPath,
-  muxAudioOntoVideo,
+  normalizeVideoClipFast,
   probeMedia,
-  runFfmpeg,
 } from './ffmpegStudio.ts';
 
-export type HfSpacesEngineBadge = 'ltx-video-distilled' | 'wan-2.1';
+export type HfSpacesEngineBadge =
+  | 'ltx-2-3'
+  | 'ltx-video-distilled'
+  | 'wan-2.2-fast'
+  | 'wan-2.1-fast'
+  | 'wan-2.1';
 
 export interface HfSpacesVideoOptions {
   prompt: string;
@@ -25,11 +28,20 @@ export interface HfSpacesVideoOptions {
   durationSec: number;
   aspectRatio: string;
   resolution: string;
+  speedMode?: SpeedMode;
   seed?: number;
   restyle?: VideoRestyleKey;
+  wantAudio?: boolean;
   audioCue?: string;
   audioPath?: string;
+  narrationText?: string;
+  /** Opt-in only: disabled by default so renders never block on remote MMAudio Space queues */
+  useRemoteMmaudio?: boolean;
   outputPrefix?: string;
+  /** Optional explicit destination path (e.g. outputs/films/<jobId>/clip_001.mp4) */
+  outputPath?: string;
+  /** Optional preferred Space ID to try first (e.g. matching previous clip in a chain) */
+  preferredSpaceId?: string;
   /** Optional lazy keyframe generator used only if T2V Spaces fail and an I2V ZeroGPU Space can take over */
   ensureKeyframe?: () => Promise<{ filePath: string; url: string; model: string } | null>;
   attempts?: string[];
@@ -43,6 +55,9 @@ export interface HfSpacesVideoResult {
   width: number;
   height: number;
   duration: number;
+  hasAudio: boolean;
+  preservedNativeAudio: boolean;
+  maxChunkDurationSec: number;
   renderBackend: HfSpacesEngineBadge;
   spaceId: string;
   endpoint: string;
@@ -93,23 +108,79 @@ interface CachedSchema {
 const SCHEMA_CACHE_TTL_MS = 15 * 60 * 1000;
 const schemaCache = new Map<string, CachedSchema>();
 
-interface SpaceCandidate {
+export interface SpaceCandidate {
   spaceId: string;
   badge: HfSpacesEngineBadge;
   supportsT2v: boolean;
   supportsI2v: boolean;
   requiresImage: boolean;
+  hasNativeAudio: boolean;
+  minDurationSec: number;
+  maxDurationSec: number;
+  dimMultiple: number;
   connectTimeoutMs: number;
   predictTimeoutMs: number;
 }
 
-const SPACE_CASCADE: SpaceCandidate[] = [
+/**
+ * Fast distilled ZeroGPU cascade in exact priority order:
+ * 1. Primary (T2V + I2V + Built-in Audio, up to 10s/clip): Lightricks/LTX-2-3
+ * 2. Secondary (Fast T2V + I2V, up to 8.5s/clip): Lightricks/ltx-video-distilled
+ * 3. Tertiary (Ultra-fast 6-step / 4-step I2V continuation):
+ *    - zerogpu-aoti/wan2-2-fp8da-aoti-faster (6-step AOTI)
+ *    - multimodalart/wan2-1-fast (4-step CausVid)
+ * 4. Last Resort Only: Wan-AI/Wan2.1 (only if all fast distilled Spaces fail)
+ */
+export const SPACE_CASCADE: SpaceCandidate[] = [
+  {
+    spaceId: 'Lightricks/LTX-2-3',
+    badge: 'ltx-2-3',
+    supportsT2v: true,
+    supportsI2v: true,
+    requiresImage: false,
+    hasNativeAudio: true,
+    minDurationSec: 1,
+    maxDurationSec: 10,
+    dimMultiple: 64,
+    connectTimeoutMs: 25_000,
+    predictTimeoutMs: 240_000,
+  },
   {
     spaceId: 'Lightricks/ltx-video-distilled',
     badge: 'ltx-video-distilled',
     supportsT2v: true,
     supportsI2v: true,
     requiresImage: false,
+    hasNativeAudio: false,
+    minDurationSec: 3,
+    maxDurationSec: 8.5,
+    dimMultiple: 32,
+    connectTimeoutMs: 25_000,
+    predictTimeoutMs: 240_000,
+  },
+  {
+    spaceId: 'zerogpu-aoti/wan2-2-fp8da-aoti-faster',
+    badge: 'wan-2.2-fast',
+    supportsT2v: false,
+    supportsI2v: true,
+    requiresImage: true,
+    hasNativeAudio: false,
+    minDurationSec: 0.5,
+    maxDurationSec: 5.0,
+    dimMultiple: 32,
+    connectTimeoutMs: 25_000,
+    predictTimeoutMs: 240_000,
+  },
+  {
+    spaceId: 'multimodalart/wan2-1-fast',
+    badge: 'wan-2.1-fast',
+    supportsT2v: false,
+    supportsI2v: true,
+    requiresImage: true,
+    hasNativeAudio: false,
+    minDurationSec: 0.3,
+    maxDurationSec: 3.4,
+    dimMultiple: 32,
     connectTimeoutMs: 25_000,
     predictTimeoutMs: 240_000,
   },
@@ -119,28 +190,20 @@ const SPACE_CASCADE: SpaceCandidate[] = [
     supportsT2v: true,
     supportsI2v: true,
     requiresImage: false,
+    hasNativeAudio: false,
+    minDurationSec: 1,
+    maxDurationSec: 5,
+    dimMultiple: 32,
     connectTimeoutMs: 20_000,
     predictTimeoutMs: 240_000,
   },
-  {
-    spaceId: 'multimodalart/wan2-1-fast',
-    badge: 'wan-2.1',
-    supportsT2v: false,
-    supportsI2v: true,
-    requiresImage: true,
-    connectTimeoutMs: 25_000,
-    predictTimeoutMs: 240_000,
-  },
-  {
-    spaceId: 'zerogpu-aoti/wan2-2-fp8da-aoti-faster',
-    badge: 'wan-2.1',
-    supportsT2v: false,
-    supportsI2v: true,
-    requiresImage: true,
-    connectTimeoutMs: 25_000,
-    predictTimeoutMs: 240_000,
-  },
 ];
+
+export function getSpaceMaxDurationSec(spaceId?: string): number {
+  if (!spaceId) return SPACE_CASCADE[0].maxDurationSec;
+  const hit = SPACE_CASCADE.find((c) => c.spaceId === spaceId);
+  return hit ? hit.maxDurationSec : SPACE_CASCADE[0].maxDurationSec;
+}
 
 function isQuotaErrorText(text: string): boolean {
   const lower = text.toLowerCase();
@@ -198,17 +261,49 @@ function snapToMultiple(val: number, multiple: number, min?: number, max?: numbe
   let snapped = Math.round(clamped / multiple) * multiple;
   if (min !== undefined && snapped < min) snapped = Math.ceil(min / multiple) * multiple;
   if (max !== undefined && snapped > max) snapped = Math.floor(max / multiple) * multiple;
-  return snapped;
+  return Math.max(multiple, snapped);
 }
 
-function resolveSpaceDimensions(aspectRatio: string): { width: number; height: number } {
+/**
+ * Fast native ZeroGPU dimensions (always divisible by 32 and 64):
+ * - Turbo (default): 768x448 (16:9), 448x768 (9:16), 512x512 (1:1)
+ * - Quality (LTX-2-3): 1024x576 (16:9), 576x1024 (9:16), 768x768 (1:1)
+ */
+function resolveSpaceDimensions(
+  aspectRatio: string,
+  candidate: SpaceCandidate,
+  speedMode: SpeedMode
+): { width: number; height: number } {
+  const useQualityDims = speedMode === 'quality' && candidate.spaceId === 'Lightricks/LTX-2-3';
+  if (useQualityDims) {
+    switch (aspectRatio) {
+      case '9:16':
+        return { width: 576, height: 1024 };
+      case '2:3':
+      case '3:4':
+        return { width: 640, height: 896 };
+      case '1:1':
+        return { width: 768, height: 768 };
+      case '21:9':
+        return { width: 1152, height: 512 };
+      case '4:3':
+      case '3:2':
+        return { width: 896, height: 640 };
+      case '16:9':
+      default:
+        return { width: 1024, height: 576 };
+    }
+  }
+
+  // Fast native dimensions (all divisible by 64 and 32)
   switch (aspectRatio) {
     case '9:16':
+      return { width: 448, height: 768 };
     case '2:3':
     case '3:4':
-      return { width: 512, height: 704 };
+      return { width: 512, height: 640 };
     case '1:1':
-      return { width: 576, height: 576 };
+      return { width: 512, height: 512 };
     case '21:9':
       return { width: 768, height: 384 };
     case '4:3':
@@ -216,7 +311,7 @@ function resolveSpaceDimensions(aspectRatio: string): { width: number; height: n
       return { width: 640, height: 512 };
     case '16:9':
     default:
-      return { width: 704, height: 512 };
+      return { width: 768, height: 448 };
   }
 }
 
@@ -230,7 +325,7 @@ function endpointReturnsVideo(def: GradioEndpointDef): boolean {
 }
 
 function isHelperEndpoint(endpointName: string): boolean {
-  return /^\/?(handle_|update_|upload_|select_|lambda)/i.test(endpointName);
+  return /^\/?(on_|handle_|update_|upload_|select_|lambda)/i.test(endpointName);
 }
 
 function endpointHasImageInput(def: GradioEndpointDef): boolean {
@@ -239,6 +334,15 @@ function endpointHasImageInput(def: GradioEndpointDef): boolean {
     const comp = (p.component || '').toLowerCase();
     const name = (p.parameter_name || '').toLowerCase();
     return comp === 'image' || name === 'input_image' || name === 'image';
+  });
+}
+
+function endpointHasOptionalImageInput(def: GradioEndpointDef): boolean {
+  const params = def.parameters || [];
+  return params.some((p) => {
+    const comp = (p.component || '').toLowerCase();
+    const label = (p.label || '').toLowerCase();
+    return comp === 'image' && (label.includes('optional') || p.parameter_default === null);
   });
 }
 
@@ -261,7 +365,6 @@ function selectEndpointFromSchema(
   );
 
   if (videoEndpoints.length === 0) {
-    // Fallback: check unnamed endpoints
     const unnamed = Object.entries(schema.unnamed_endpoints || {}).filter(([, def]) =>
       endpointReturnsVideo(def)
     );
@@ -272,13 +375,9 @@ function selectEndpointFromSchema(
   }
 
   if (hasImage) {
-    // Prefer explicit image-to-video endpoint
-    const i2vExact = videoEndpoints.find(([ep]) =>
-      /image.?to.?video|i2v/i.test(ep)
-    );
+    const i2vExact = videoEndpoints.find(([ep]) => /image.?to.?video|i2v/i.test(ep));
     if (i2vExact) return { endpoint: i2vExact[0], def: i2vExact[1] };
 
-    // Next prefer any video generation endpoint that accepts both an Image and a Prompt
     const withImageAndPrompt = videoEndpoints.find(
       ([ep, def]) =>
         !/video.?to.?video|v2v/i.test(ep) &&
@@ -287,29 +386,32 @@ function selectEndpointFromSchema(
     );
     if (withImageAndPrompt) return { endpoint: withImageAndPrompt[0], def: withImageAndPrompt[1] };
 
-    // Next prefer any video endpoint that accepts an Image component
     const withImage = videoEndpoints.find(
       ([ep, def]) => !/video.?to.?video|v2v/i.test(ep) && endpointHasImageInput(def)
     );
     if (withImage) return { endpoint: withImage[0], def: withImage[1] };
   } else {
-    // Prefer explicit text-to-video endpoint
-    const t2vExact = videoEndpoints.find(([ep]) =>
-      /text.?to.?video|t2v/i.test(ep)
-    );
+    const t2vExact = videoEndpoints.find(([ep]) => /text.?to.?video|t2v/i.test(ep));
     if (t2vExact) return { endpoint: t2vExact[0], def: t2vExact[1] };
 
-    // Prefer video endpoint with prompt that doesn't require an Image component
-    const t2vGeneric = videoEndpoints.find(
+    const t2vNoImage = videoEndpoints.find(
       ([ep, def]) =>
         !/video.?to.?video|v2v/i.test(ep) &&
         endpointHasPromptInput(def) &&
         !endpointHasImageInput(def)
     );
-    if (t2vGeneric) return { endpoint: t2vGeneric[0], def: t2vGeneric[1] };
+    if (t2vNoImage) return { endpoint: t2vNoImage[0], def: t2vNoImage[1] };
+
+    // Unified endpoint with optional image input (e.g. Lightricks/LTX-2-3 /generate_video)
+    const t2vOptionalImg = videoEndpoints.find(
+      ([ep, def]) =>
+        !/video.?to.?video|v2v/i.test(ep) &&
+        endpointHasPromptInput(def) &&
+        endpointHasOptionalImageInput(def)
+    );
+    if (t2vOptionalImg) return { endpoint: t2vOptionalImg[0], def: t2vOptionalImg[1] };
   }
 
-  // Last resort: any generate/predict video endpoint
   const fallback = videoEndpoints.find(
     ([ep, def]) => !/video.?to.?video|v2v/i.test(ep) && endpointHasPromptInput(def)
   );
@@ -319,15 +421,21 @@ function selectEndpointFromSchema(
 }
 
 function buildDynamicPredictArgs(params: {
+  candidate: SpaceCandidate;
   endpoint: string;
   def: GradioEndpointDef;
   prompt: string;
   durationSec: number;
   aspectRatio: string;
+  speedMode: SpeedMode;
   seed?: number;
   imagePath?: string;
 }): unknown[] {
-  const { width: targetW, height: targetH } = resolveSpaceDimensions(params.aspectRatio);
+  const { width: targetW, height: targetH } = resolveSpaceDimensions(
+    params.aspectRatio,
+    params.candidate,
+    params.speedMode
+  );
   const isI2v = Boolean(params.imagePath) && !/text.?to.?video|t2v/i.test(params.endpoint);
   const effectiveSeed =
     typeof params.seed === 'number' && Number.isFinite(params.seed)
@@ -347,7 +455,7 @@ function buildDynamicPredictArgs(params: {
 
     // 1. Image input parameter
     if (comp === 'image') {
-      if (params.imagePath && fs.existsSync(params.imagePath)) {
+      if (isI2v && params.imagePath && fs.existsSync(params.imagePath)) {
         return handle_file(params.imagePath);
       }
       return p.parameter_has_default ? p.parameter_default : null;
@@ -361,7 +469,12 @@ function buildDynamicPredictArgs(params: {
       return p.parameter_has_default ? p.parameter_default : null;
     }
 
-    // 2. Negative prompt (must check BEFORE generic 'prompt')
+    // 2. Enhance prompt checkbox (keep false so we don't add LLM delay inside Space)
+    if (name === 'enhance_prompt' || label.includes('enhance prompt')) {
+      return false;
+    }
+
+    // 3. Negative prompt (check BEFORE generic 'prompt')
     if (name.includes('negative') || label.includes('negative')) {
       if (typeof p.parameter_default === 'string' && p.parameter_default.trim()) {
         return p.parameter_default;
@@ -369,40 +482,67 @@ function buildDynamicPredictArgs(params: {
       return negativeDefault;
     }
 
-    // 3. Prompt
+    // 4. Prompt
     if (name.includes('prompt') || label.includes('prompt')) {
       return params.prompt;
     }
 
-    // 4. Mode dropdown (e.g. LTX-Video uses 'text-to-video' vs 'image-to-video')
+    // 5. Mode dropdown (e.g. LTX-Video uses 'text-to-video' vs 'image-to-video')
     if (name === 'mode' || label === 'mode' || name === 'task') {
       return isI2v ? 'image-to-video' : 'text-to-video';
     }
 
-    // 5. Height / Width sliders (snap to multiple of 32 inside Space slider bounds)
-    if (name === 'height' || name === 'height_ui' || label === 'height' || label.startsWith('output height')) {
-      return snapToMultiple(targetH, 32, bounds.min ?? 256, bounds.max ?? 1024);
+    // 6. Height / Width sliders & number inputs (always divisible by candidate.dimMultiple)
+    if (
+      name === 'height' ||
+      name === 'height_ui' ||
+      label === 'height' ||
+      label.startsWith('output height')
+    ) {
+      return snapToMultiple(
+        targetH,
+        params.candidate.dimMultiple,
+        bounds.min ?? 256,
+        bounds.max ?? 1536
+      );
     }
-    if (name === 'width' || name === 'width_ui' || label === 'width' || label.startsWith('output width')) {
-      return snapToMultiple(targetW, 32, bounds.min ?? 256, bounds.max ?? 1024);
+    if (
+      name === 'width' ||
+      name === 'width_ui' ||
+      label === 'width' ||
+      label.startsWith('output width')
+    ) {
+      return snapToMultiple(
+        targetW,
+        params.candidate.dimMultiple,
+        bounds.min ?? 256,
+        bounds.max ?? 1536
+      );
     }
 
-    // 6. Aspect ratio / size dropdown (e.g. Wan 2.1 Space)
+    // 7. Aspect ratio / size dropdown (e.g. Wan 2.1 Space)
     if (name.includes('size') || name.includes('resolution') || name.includes('aspect')) {
       if (p.parameter_has_default && p.parameter_default !== undefined) {
         return p.parameter_default;
       }
     }
 
-    // 7. Duration (seconds)
+    // 8. Duration (seconds) — intersect candidate bounds and live schema bounds
     if (name.includes('duration') || label.includes('duration')) {
-      const clamped = clamp(params.durationSec, bounds.min ?? 1, bounds.max ?? 5);
-      // Keep integer if bounds/default look integer-based, else 1 decimal
-      const defNum = typeof p.parameter_default === 'number' ? p.parameter_default : 2;
-      return Number.isInteger(defNum) ? Math.round(clamped) : Number(clamped.toFixed(1));
+      const minD = Math.max(params.candidate.minDurationSec, bounds.min ?? 0.3);
+      const maxD = Math.min(params.candidate.maxDurationSec, bounds.max ?? 10);
+      const clamped = clamp(params.durationSec, minD, maxD);
+      const defNum = typeof p.parameter_default === 'number' ? p.parameter_default : 3;
+      // Preserve 0.5/0.1 precision on sliders like LTX-2-3 (1..10) and LTX-distilled (3..8.5)
+      if (params.candidate.spaceId === 'Lightricks/LTX-2-3') {
+        return Math.round(clamped);
+      }
+      return Number.isInteger(defNum) && Number.isInteger(maxD)
+        ? Math.round(clamped)
+        : Number(clamped.toFixed(1));
     }
 
-    // 8. Seed / randomize_seed
+    // 9. Seed / randomize_seed
     if (name.includes('randomize') || label.includes('randomize')) {
       return randomizeSeed;
     }
@@ -410,7 +550,7 @@ function buildDynamicPredictArgs(params: {
       return Math.round(clamp(effectiveSeed, bounds.min ?? 0, bounds.max ?? 2_147_483_647));
     }
 
-    // 9. Preserve Space default for guidance, steps, frames, improve_texture, etc.
+    // 10. Preserve Space default for guidance, steps, frames, improve_texture, etc.
     if (p.parameter_has_default && p.parameter_default !== undefined) {
       return p.parameter_default;
     }
@@ -443,7 +583,6 @@ function extractVideoLocation(payload: unknown): { url?: string; localPath?: str
 
   if (typeof payload === 'object') {
     const obj = payload as Record<string, unknown>;
-    // Gradio VideoData: { video: { url, path }, subtitles }
     if (obj.video) {
       const nested = extractVideoLocation(obj.video);
       if (nested) return nested;
@@ -509,99 +648,6 @@ async function downloadOrCopyVideo(
   return out.filePath;
 }
 
-async function normalizeAndMuxVideo(params: {
-  rawVideoPath: string;
-  aspectRatio: string;
-  resolution: string;
-  restyle?: VideoRestyleKey;
-  audioCue?: string;
-  audioPath?: string;
-  outputPrefix: string;
-}): Promise<{ filePath: string; url: string; width: number; height: number; duration: number }> {
-  const { width: targetW, height: targetH } = resolveVideoDimensions(
-    params.aspectRatio,
-    params.resolution
-  );
-  const normOut = makeOutputPath(`${params.outputPrefix}_norm`, 'mp4');
-
-  // Always normalize to H.264 yuv420p MP4 scaled cleanly to the requested resolution
-  const vf = `scale=${targetW}:${targetH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${targetW}:${targetH},setsar=1,format=yuv420p`;
-
-  await runFfmpeg([
-    '-i',
-    params.rawVideoPath,
-    '-vf',
-    vf,
-    '-c:v',
-    'libx264',
-    '-preset',
-    'fast',
-    '-crf',
-    '19',
-    '-pix_fmt',
-    'yuv420p',
-    '-movflags',
-    '+faststart',
-    '-c:a',
-    'aac',
-    '-b:a',
-    '192k',
-    normOut.filePath,
-  ]);
-
-  await fsp.unlink(params.rawVideoPath).catch(() => {});
-  let currentPath = normOut.filePath;
-
-  if (params.restyle) {
-    const restyled = await applyVideoRestyle(
-      currentPath,
-      params.restyle,
-      `${params.outputPrefix}_restyle`
-    );
-    await fsp.unlink(currentPath).catch(() => {});
-    currentPath = restyled.filePath;
-  }
-
-  let info = await probeMedia(currentPath);
-
-  if ((params.audioPath || params.audioCue) && !info.hasAudio) {
-    let tempSfxPath: string | undefined;
-    try {
-      let audioFile = params.audioPath;
-      if (!audioFile && params.audioCue) {
-        const sfx = await generateProceduralSfx(params.audioCue, Math.max(1, info.duration));
-        audioFile = sfx.filePath;
-        tempSfxPath = sfx.filePath;
-      }
-      if (audioFile) {
-        const muxed = await muxAudioOntoVideo({
-          videoPath: currentPath,
-          audioPath: audioFile,
-          mixOriginal: false,
-          outputPrefix: `${params.outputPrefix}_av`,
-        });
-        await fsp.unlink(currentPath).catch(() => {});
-        currentPath = muxed.filePath;
-        info = await probeMedia(currentPath);
-      }
-    } catch {
-      // Non-fatal: keep normalized real diffusion video if optional SFX mux fails
-    } finally {
-      if (tempSfxPath) {
-        await fsp.unlink(tempSfxPath).catch(() => {});
-      }
-    }
-  }
-
-  return {
-    filePath: currentPath,
-    url: filePathToOutputUrl(currentPath),
-    width: info.width,
-    height: info.height,
-    duration: info.duration,
-  };
-}
-
 function getSpaceSchemaCached(spaceId: string): GradioApiSchema | null {
   const hit = schemaCache.get(spaceId);
   if (hit && Date.now() - hit.fetchedAt < SCHEMA_CACHE_TTL_MS) {
@@ -610,9 +656,21 @@ function getSpaceSchemaCached(spaceId: string): GradioApiSchema | null {
   return null;
 }
 
+function buildOrderedCandidates(preferredSpaceId?: string): SpaceCandidate[] {
+  if (!preferredSpaceId) return [...SPACE_CASCADE];
+  const preferred = SPACE_CASCADE.find((c) => c.spaceId === preferredSpaceId);
+  if (!preferred || preferred.spaceId === 'Wan-AI/Wan2.1') {
+    return [...SPACE_CASCADE];
+  }
+  return [preferred, ...SPACE_CASCADE.filter((c) => c.spaceId !== preferred.spaceId)];
+}
+
 /**
- * Generates real AI video via public Hugging Face ZeroGPU Spaces using @gradio/client.
- * Works anonymously out-of-the-box (zero keys) and automatically uses HF_TOKEN when set in .env.
+ * Generates real AI video via fast distilled Hugging Face ZeroGPU Spaces using @gradio/client:
+ * 1. Lightricks/LTX-2-3 (T2V + I2V + Built-in Synchronized Audio, up to 10s/clip)
+ * 2. Lightricks/ltx-video-distilled (Fast T2V + I2V, up to 8.5s/clip)
+ * 3. zerogpu-aoti/wan2-2-fp8da-aoti-faster & multimodalart/wan2-1-fast (Ultra-fast I2V)
+ * 4. Wan-AI/Wan2.1 (Last Resort Only)
  */
 export async function generateVideoViaHfSpaces(
   options: HfSpacesVideoOptions
@@ -621,6 +679,7 @@ export async function generateVideoViaHfSpaces(
   const hfToken = env.hfToken?.trim() || '';
   const attempts = options.attempts ?? [];
   const outputPrefix = options.outputPrefix || 'hf_zerogpu';
+  const speedMode: SpeedMode = options.speedMode === 'quality' ? 'quality' : 'turbo';
 
   let keyframePath = options.keyframePath;
   let keyframeUrl = options.keyframeUrl;
@@ -628,11 +687,7 @@ export async function generateVideoViaHfSpaces(
 
   const quotaErrors: string[] = [];
   const errors: string[] = [];
-
-  // Order candidates: if an image keyframe is provided, prioritize I2V-capable Spaces;
-  // otherwise start with Primary T2V (Lightricks/ltx-video-distilled -> Wan-AI/Wan2.1),
-  // then fall back to fast I2V ZeroGPU Spaces with a FLUX.2 keyframe if available.
-  const candidates = [...SPACE_CASCADE];
+  const candidates = buildOrderedCandidates(options.preferredSpaceId);
 
   for (const candidate of candidates) {
     let localImageForSpace = keyframePath;
@@ -675,7 +730,7 @@ export async function generateVideoViaHfSpaces(
         `Connect ${candidate.spaceId}`
       );
 
-      // Dynamically inspect Space API via view_api() and cache the schema
+      // Dynamically inspect Space API via view_api() with cached schemas
       let schema = getSpaceSchemaCached(candidate.spaceId);
       if (!schema) {
         schema = (await withTimeout(
@@ -693,11 +748,13 @@ export async function generateVideoViaHfSpaces(
       }
 
       const args = buildDynamicPredictArgs({
+        candidate,
         endpoint: resolved.endpoint,
         def: resolved.def,
         prompt: options.prompt,
         durationSec: options.durationSec,
         aspectRatio: options.aspectRatio,
+        speedMode,
         seed: options.seed,
         imagePath: hasImage ? localImageForSpace : undefined,
       });
@@ -715,16 +772,30 @@ export async function generateVideoViaHfSpaces(
         );
       }
 
-      const rawPath = await downloadOrCopyVideo(videoLoc, `${outputPrefix}_raw`, hfToken || undefined);
-      const normalized = await normalizeAndMuxVideo({
-        rawVideoPath: rawPath,
+      const rawPath = await downloadOrCopyVideo(
+        videoLoc,
+        `${outputPrefix}_raw`,
+        hfToken || undefined
+      );
+
+      // Inspect raw MP4 with ffprobe so native synchronized audio (e.g. Lightricks/LTX-2-3) is preserved directly
+      const rawProbe = await probeMedia(rawPath);
+      const wantAudio = options.wantAudio ?? Boolean(options.audioCue || options.audioPath);
+
+      const normalized = await normalizeVideoClipFast({
+        inputPath: rawPath,
+        outputPath: options.outputPath,
+        outputPrefix,
         aspectRatio: options.aspectRatio,
         resolution: options.resolution,
+        speedMode,
         restyle: options.restyle,
-        audioCue: options.audioCue,
-        audioPath: options.audioPath,
-        outputPrefix,
+        wantAudio,
+        audioCue: rawProbe.hasAudio ? undefined : options.audioCue,
+        audioPath: rawProbe.hasAudio ? undefined : options.audioPath,
+        narrationText: rawProbe.hasAudio ? undefined : options.narrationText,
       });
+      await fsp.unlink(rawPath).catch(() => {});
 
       let thumbPath = keyframePath || '';
       let thumbUrl = keyframeUrl || '';
@@ -740,7 +811,11 @@ export async function generateVideoViaHfSpaces(
         }
       }
 
-      attempts.push(`hf-spaces-free (${candidate.spaceId}${resolved.endpoint}): succeeded`);
+      attempts.push(
+        `hf-spaces-free (${candidate.spaceId}${resolved.endpoint}): succeeded (${normalized.duration.toFixed(
+          2
+        )}s, nativeAudio=${rawProbe.hasAudio})`
+      );
 
       return {
         filePath: normalized.filePath,
@@ -750,6 +825,9 @@ export async function generateVideoViaHfSpaces(
         width: normalized.width,
         height: normalized.height,
         duration: normalized.duration,
+        hasAudio: normalized.hasAudio,
+        preservedNativeAudio: rawProbe.hasAudio,
+        maxChunkDurationSec: candidate.maxDurationSec,
         renderBackend: candidate.badge,
         spaceId: candidate.spaceId,
         endpoint: resolved.endpoint,
@@ -764,7 +842,6 @@ export async function generateVideoViaHfSpaces(
       if (isQuotaErrorText(cleanMsg)) {
         quotaErrors.push(`${candidate.spaceId}: ${cleanMsg}`);
       }
-      // Invalidate cached schema in case endpoint signature changed
       schemaCache.delete(candidate.spaceId);
     } finally {
       try {

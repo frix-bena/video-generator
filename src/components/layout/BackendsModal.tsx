@@ -80,7 +80,7 @@ export const BackendsModal: React.FC = () => {
             ? `Connected live to ComfyUI (${newComfy.endpoint}).`
             : `Saved COMFYUI_URL, but /system_stats did not answer yet — verify the tunnel is running.`
           : `Saved live (${updated.updatedKeys.join(', ') || 'refreshed'}) — active engine: ${
-              updated.videoDiffusion?.primaryEngine || 'ltx-video-distilled'
+              updated.videoDiffusion?.primaryEngine || 'ltx-2-3'
             }.`;
 
       setFeedback({ kind: 'success', text: statusDetail });
@@ -200,7 +200,7 @@ export const BackendsModal: React.FC = () => {
             <div className="cg-between">
               <span className="cg-label">Live Engine Status</span>
               <span className="cg-badge cg-badge-emerald" style={{ fontSize: 10.5 }}>
-                <Sparkles size={10} /> Primary: {vd?.primaryEngine || 'ltx-video-distilled'}
+                <Sparkles size={10} /> Primary: {vd?.primaryEngine || 'ltx-2-3'}
               </span>
             </div>
 

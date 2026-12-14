@@ -42,11 +42,14 @@ export type VideoRestyleKey =
   | 'pencil-sketch'
   | '35mm-cinema';
 
+export type SpeedMode = 'turbo' | 'quality';
+
 export interface MediaProbeInfo {
   duration: number;
   width: number;
   height: number;
   hasAudio: boolean;
+  audioCodec?: string;
   fps: number;
 }
 
@@ -289,6 +292,7 @@ export async function probeMedia(filePath: string): Promise<MediaProbeInfo> {
     format?: { duration?: string };
     streams?: Array<{
       codec_type?: string;
+      codec_name?: string;
       width?: number;
       height?: number;
       r_frame_rate?: string;
@@ -307,6 +311,7 @@ export async function probeMedia(filePath: string): Promise<MediaProbeInfo> {
     width: videoStream?.width || 1280,
     height: videoStream?.height || 720,
     hasAudio: Boolean(audioStream),
+    audioCodec: audioStream?.codec_name,
     fps: fps || 24,
   };
 }
@@ -353,8 +358,14 @@ export async function extractVideoFrames(videoPath: string, count: number = 4): 
   return framePaths;
 }
 
-export async function extractLastFrame(videoPath: string): Promise<{ filePath: string; url: string }> {
-  const out = makeOutputPath('lastframe', 'png');
+export async function extractLastFrame(
+  videoPath: string,
+  targetPath?: string
+): Promise<{ filePath: string; url: string }> {
+  const out = targetPath
+    ? { filePath: targetPath, url: filePathToOutputUrl(targetPath) }
+    : makeOutputPath('lastframe', 'png');
+  fs.mkdirSync(path.dirname(out.filePath), { recursive: true });
   try {
     await runFfmpeg(['-sseof', '-0.1', '-i', videoPath, '-frames:v', '1', out.filePath]);
   } catch {
@@ -521,7 +532,7 @@ export async function generateProceduralSfx(
     '-i',
     filterExpr,
     '-ar',
-    '44100',
+    '48000',
     '-ac',
     '2',
     '-c:a',
@@ -530,6 +541,91 @@ export async function generateProceduralSfx(
   ]);
 
   return out;
+}
+
+/**
+ * Optional local msedge-tts / edge-tts narration synthesis (< 2s when installed).
+ * Returns null cleanly if msedge-tts is not installed or narration text is empty.
+ */
+export async function tryGenerateMsEdgeTts(
+  text: string,
+  voice: string = 'en-US-AriaNeural',
+  outputPath?: string
+): Promise<{ filePath: string; url: string } | null> {
+  const cleanText = text.replace(/\s+/g, ' ').trim();
+  if (!cleanText) return null;
+
+  const out = outputPath
+    ? { filePath: outputPath, url: filePathToOutputUrl(outputPath) }
+    : makeOutputPath('msedge_tts', 'mp3');
+
+  // Try CLI `edge-tts` / `msedge-tts` if installed on PATH
+  for (const bin of ['edge-tts', 'msedge-tts']) {
+    try {
+      await runProcess(
+        bin,
+        ['--voice', voice, '--text', cleanText, '--write-media', out.filePath],
+        8_000
+      );
+      if (fs.existsSync(out.filePath) && fs.statSync(out.filePath).size > 256) {
+        return out;
+      }
+    } catch {
+      // Binary not installed or unreachable — continue silently
+    }
+  }
+  return null;
+}
+
+/**
+ * Synthesizes an instant local ffmpeg foley/ambient audio bed (+ optional msedge-tts narration)
+ * in < 2 seconds. Never blocks on remote MMAudio queues.
+ */
+export async function synthesizeLocalAudioBed(options: {
+  cuePrompt: string;
+  durationSec: number;
+  narrationText?: string;
+  voice?: string;
+  outputPrefix?: string;
+}): Promise<{ filePath: string; url: string; hasNarration: boolean }> {
+  const sfx = await generateProceduralSfx(options.cuePrompt, options.durationSec);
+  if (!options.narrationText?.trim()) {
+    return { ...sfx, hasNarration: false };
+  }
+
+  const tts = await tryGenerateMsEdgeTts(options.narrationText, options.voice);
+  if (!tts) {
+    return { ...sfx, hasNarration: false };
+  }
+
+  const mixedOut = makeOutputPath(options.outputPrefix || 'audio_bed', 'wav');
+  try {
+    await runFfmpeg([
+      '-i',
+      sfx.filePath,
+      '-i',
+      tts.filePath,
+      '-filter_complex',
+      '[0:a]volume=0.55[bed];[1:a]volume=1.15[vox];[bed][vox]amix=inputs=2:duration=first:dropout_transition=2[aout]',
+      '-map',
+      '[aout]',
+      '-ar',
+      '48000',
+      '-ac',
+      '2',
+      '-c:a',
+      'pcm_s16le',
+      mixedOut.filePath,
+    ]);
+    return { filePath: mixedOut.filePath, url: mixedOut.url, hasNarration: true };
+  } catch {
+    return { ...sfx, hasNarration: false };
+  } finally {
+    await fsp.unlink(tts.filePath).catch(() => {});
+    if (fs.existsSync(mixedOut.filePath)) {
+      await fsp.unlink(sfx.filePath).catch(() => {});
+    }
+  }
 }
 
 /**
@@ -776,9 +872,11 @@ export async function stitchClipsWithXfade(
     '-c:v',
     'libx264',
     '-preset',
-    'fast',
+    'ultrafast',
     '-crf',
-    '18',
+    '22',
+    '-threads',
+    '0',
     '-pix_fmt',
     'yuv420p',
     '-movflags',
@@ -791,14 +889,371 @@ export async function stitchClipsWithXfade(
 }
 
 /**
+ * Normalizes any video clip to uniform H.264 yuv420p MP4 + uniform 48kHz stereo AAC audio
+ * (preserving native audio when present, or adding optional local foley / silence)
+ * so multi-clip chains can be concatenated instantaneously with `-f concat -safe 0 -c copy`.
+ */
+export async function normalizeVideoClipFast(options: {
+  inputPath: string;
+  outputPath?: string;
+  outputPrefix?: string;
+  aspectRatio: string;
+  resolution: string;
+  fps?: number;
+  speedMode?: SpeedMode;
+  restyle?: VideoRestyleKey;
+  wantAudio?: boolean;
+  audioCue?: string;
+  audioPath?: string;
+  narrationText?: string;
+}): Promise<{
+  filePath: string;
+  url: string;
+  width: number;
+  height: number;
+  duration: number;
+  hasAudio: boolean;
+  preservedNativeAudio: boolean;
+}> {
+  const speedMode: SpeedMode = options.speedMode === 'quality' ? 'quality' : 'turbo';
+  const effectiveResolution =
+    speedMode === 'turbo' && ['1080p', '4K'].includes(options.resolution)
+      ? options.resolution
+      : options.resolution;
+  const { width: targetW, height: targetH } = resolveVideoDimensions(
+    options.aspectRatio,
+    effectiveResolution
+  );
+  const fps = options.fps || 24;
+  const rawInfo = await probeMedia(options.inputPath);
+  const preservedNativeAudio = rawInfo.hasAudio;
+
+  const out = options.outputPath
+    ? { filePath: options.outputPath, url: filePathToOutputUrl(options.outputPath) }
+    : makeOutputPath(options.outputPrefix || 'norm', 'mp4');
+  fs.mkdirSync(path.dirname(out.filePath), { recursive: true });
+
+  const vfParts: string[] = [
+    `scale=${targetW}:${targetH}:force_original_aspect_ratio=increase:flags=${
+      speedMode === 'turbo' ? 'fast_bilinear' : 'lanczos'
+    }`,
+    `crop=${targetW}:${targetH}`,
+    `fps=${fps}`,
+    'setsar=1',
+  ];
+  if (options.restyle) {
+    vfParts.push(getRestyleVideoFilter(options.restyle));
+  }
+  vfParts.push('format=yuv420p');
+
+  let tempAudioPath: string | undefined;
+  let externalAudioPath: string | undefined;
+
+  if (!preservedNativeAudio && options.wantAudio !== false) {
+    if (options.audioPath && fs.existsSync(options.audioPath)) {
+      externalAudioPath = options.audioPath;
+    } else if (options.audioCue?.trim()) {
+      try {
+        const bed = await synthesizeLocalAudioBed({
+          cuePrompt: options.audioCue.trim(),
+          durationSec: Math.max(1, rawInfo.duration),
+          narrationText: options.narrationText,
+        });
+        externalAudioPath = bed.filePath;
+        tempAudioPath = bed.filePath;
+      } catch {
+        // Non-fatal: continue without synthesized bed
+      }
+    }
+  }
+
+  const preset = speedMode === 'quality' ? 'fast' : 'ultrafast';
+  const crf = speedMode === 'quality' ? '19' : '22';
+
+  try {
+    const args: string[] = ['-i', options.inputPath];
+    if (externalAudioPath) {
+      args.push('-i', externalAudioPath);
+    }
+
+    args.push(
+      '-map',
+      '0:v:0',
+      '-vf',
+      vfParts.join(','),
+      '-c:v',
+      'libx264',
+      '-preset',
+      preset,
+      '-crf',
+      crf,
+      '-threads',
+      '0',
+      '-pix_fmt',
+      'yuv420p',
+      '-video_track_timescale',
+      '24000',
+      '-movflags',
+      '+faststart'
+    );
+
+    if (preservedNativeAudio) {
+      // Preserve native synchronized audio directly (e.g. Lightricks/LTX-2-3)
+      args.push('-map', '0:a:0', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2');
+    } else if (externalAudioPath) {
+      args.push('-map', '1:a:0', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-shortest');
+    } else {
+      args.push('-an');
+    }
+
+    args.push(out.filePath);
+    await runFfmpeg(args);
+  } finally {
+    if (tempAudioPath) {
+      await fsp.unlink(tempAudioPath).catch(() => {});
+    }
+  }
+
+  const info = await probeMedia(out.filePath);
+  return {
+    filePath: out.filePath,
+    url: out.url,
+    width: info.width,
+    height: info.height,
+    duration: info.duration,
+    hasAudio: info.hasAudio,
+    preservedNativeAudio,
+  };
+}
+
+/**
+ * Ultra-fast zero-reencode concatenation (`-f concat -safe 0 -c copy`) for normalized clips
+ * without crossfades. Automatically falls back to fast re-encode if stream specs differ.
+ */
+export async function concatClipsFastCopy(
+  clipPaths: string[],
+  outputPrefix: string = 'chain_master',
+  speedMode: SpeedMode = 'turbo'
+): Promise<{ filePath: string; url: string; duration: number; width: number; height: number; hasAudio: boolean }> {
+  if (clipPaths.length === 0) {
+    throw new Error('At least one clip is required for concatenation');
+  }
+  if (clipPaths.length === 1) {
+    const info = await probeMedia(clipPaths[0]);
+    return {
+      filePath: clipPaths[0],
+      url: filePathToOutputUrl(clipPaths[0]),
+      duration: info.duration,
+      width: info.width,
+      height: info.height,
+      hasAudio: info.hasAudio,
+    };
+  }
+
+  const out = makeOutputPath(outputPrefix, 'mp4');
+  const listPath = makeOutputPath(`${outputPrefix}_list`, 'txt').filePath;
+  const listContent = clipPaths
+    .map((p) => `file '${path.resolve(p).replace(/'/g, "'\\''")}'`)
+    .join('\n');
+  await fsp.writeFile(listPath, `${listContent}\n`, 'utf8');
+
+  try {
+    // Attempt instant `-f concat -safe 0 -c copy` first
+    const probes = await Promise.all(clipPaths.map((p) => probeMedia(p)));
+    const first = probes[0];
+    const uniformStreams = probes.every(
+      (p) =>
+        p.width === first.width &&
+        p.height === first.height &&
+        p.hasAudio === first.hasAudio
+    );
+
+    if (uniformStreams) {
+      try {
+        await runFfmpeg([
+          '-f',
+          'concat',
+          '-safe',
+          '0',
+          '-i',
+          listPath,
+          '-c',
+          'copy',
+          '-movflags',
+          '+faststart',
+          out.filePath,
+        ]);
+        const info = await probeMedia(out.filePath);
+        return {
+          filePath: out.filePath,
+          url: out.url,
+          duration: info.duration,
+          width: info.width,
+          height: info.height,
+          hasAudio: info.hasAudio,
+        };
+      } catch {
+        // Fall through to fast ultrafast concat re-encode
+      }
+    }
+
+    // Safe ultrafast fallback if clips came from mixed Spaces (e.g. one with audio and one without)
+    const anyAudio = probes.some((p) => p.hasAudio);
+    const targetW = first.width;
+    const targetH = first.height;
+    const inputArgs: string[] = [];
+    const filterParts: string[] = [];
+    const concatInputs: string[] = [];
+
+    for (let i = 0; i < clipPaths.length; i++) {
+      inputArgs.push('-i', clipPaths[i]);
+      filterParts.push(
+        `[${i}:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=increase,crop=${targetW}:${targetH},fps=24,setsar=1,format=yuv420p[v${i}]`
+      );
+      if (anyAudio) {
+        if (probes[i].hasAudio) {
+          filterParts.push(
+            `[${i}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a${i}]`
+          );
+        } else {
+          filterParts.push(
+            `anullsrc=r=48000:cl=stereo,atrim=0:${probes[i].duration.toFixed(3)}[a${i}]`
+          );
+        }
+        concatInputs.push(`[v${i}][a${i}]`);
+      } else {
+        concatInputs.push(`[v${i}]`);
+      }
+    }
+
+    filterParts.push(
+      `${concatInputs.join('')}concat=n=${clipPaths.length}:v=1:a=${anyAudio ? 1 : 0}[vout]${
+        anyAudio ? '[aout]' : ''
+      }`
+    );
+
+    const args: string[] = [
+      ...inputArgs,
+      '-filter_complex',
+      filterParts.join(';'),
+      '-map',
+      '[vout]',
+    ];
+    if (anyAudio) {
+      args.push('-map', '[aout]', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2');
+    } else {
+      args.push('-an');
+    }
+    args.push(
+      '-c:v',
+      'libx264',
+      '-preset',
+      speedMode === 'quality' ? 'fast' : 'ultrafast',
+      '-crf',
+      speedMode === 'quality' ? '19' : '22',
+      '-threads',
+      '0',
+      '-pix_fmt',
+      'yuv420p',
+      '-movflags',
+      '+faststart',
+      out.filePath
+    );
+
+    await runFfmpeg(args);
+    const info = await probeMedia(out.filePath);
+    return {
+      filePath: out.filePath,
+      url: out.url,
+      duration: info.duration,
+      width: info.width,
+      height: info.height,
+      hasAudio: info.hasAudio,
+    };
+  } finally {
+    await fsp.unlink(listPath).catch(() => {});
+  }
+}
+
+/**
+ * Cleanly trims a video to `targetDurationSec` (only when it exceeds target by > 0.45s)
+ * and verifies exact final duration with ffprobe.
+ */
+export async function trimVideoToDuration(
+  videoPath: string,
+  targetDurationSec: number,
+  outputPrefix: string = 'trimmed',
+  speedMode: SpeedMode = 'turbo'
+): Promise<{ filePath: string; url: string; duration: number; width: number; height: number; hasAudio: boolean }> {
+  const info = await probeMedia(videoPath);
+  if (info.duration <= targetDurationSec + 0.45) {
+    return {
+      filePath: videoPath,
+      url: filePathToOutputUrl(videoPath),
+      duration: info.duration,
+      width: info.width,
+      height: info.height,
+      hasAudio: info.hasAudio,
+    };
+  }
+
+  const out = makeOutputPath(outputPrefix, 'mp4');
+  const args: string[] = [
+    '-i',
+    videoPath,
+    '-t',
+    targetDurationSec.toFixed(3),
+    '-c:v',
+    'libx264',
+    '-preset',
+    speedMode === 'quality' ? 'fast' : 'ultrafast',
+    '-crf',
+    speedMode === 'quality' ? '19' : '22',
+    '-threads',
+    '0',
+    '-pix_fmt',
+    'yuv420p',
+  ];
+  if (info.hasAudio) {
+    args.push('-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2');
+  } else {
+    args.push('-an');
+  }
+  args.push('-movflags', '+faststart', out.filePath);
+
+  await runFfmpeg(args);
+  const trimmedInfo = await probeMedia(out.filePath);
+  return {
+    filePath: out.filePath,
+    url: out.url,
+    duration: trimmedInfo.duration,
+    width: trimmedInfo.width,
+    height: trimmedInfo.height,
+    hasAudio: trimmedInfo.hasAudio,
+  };
+}
+
+/**
  * Seamlessly concatenates clips (e.g., video extension or R2 world segments).
+ * Uses `-f concat -safe 0 -c copy` by default when no crossfade is requested.
  */
 export async function concatClipsSeamless(
   clipPaths: string[],
   aspectRatio: string = '16:9',
   resolution: string = '720p',
-  outputPrefix: string = 'concat'
+  outputPrefix: string = 'concat',
+  useCrossfade: boolean = false
 ): Promise<{ filePath: string; url: string; duration: number; width: number; height: number }> {
+  if (!useCrossfade) {
+    const fast = await concatClipsFastCopy(clipPaths, outputPrefix);
+    return {
+      filePath: fast.filePath,
+      url: fast.url,
+      duration: fast.duration,
+      width: fast.width,
+      height: fast.height,
+    };
+  }
   return stitchClipsWithXfade(
     clipPaths,
     clipPaths.slice(1).map(() => 'dissolve'),
@@ -962,7 +1417,7 @@ export async function applyVideoRestyle(
 
   const args: string[] = ['-i', videoPath, '-vf', filter];
   if (info.hasAudio) {
-    args.push('-c:a', 'aac', '-b:a', '192k');
+    args.push('-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2');
   } else {
     args.push('-an');
   }
@@ -970,9 +1425,11 @@ export async function applyVideoRestyle(
     '-c:v',
     'libx264',
     '-preset',
-    'fast',
+    'ultrafast',
     '-crf',
-    '18',
+    '22',
+    '-threads',
+    '0',
     '-pix_fmt',
     'yuv420p',
     '-movflags',
@@ -1025,7 +1482,7 @@ export async function upscaleMedia(options: {
     const out = makeOutputPath(`upscale_${options.targetResolution.toLowerCase()}`, 'mp4');
     const args: string[] = ['-i', options.inputPath, '-vf', vfParts.join(',')];
     if (info.hasAudio) {
-      args.push('-c:a', 'aac', '-b:a', '192k');
+      args.push('-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2');
     } else {
       args.push('-an');
     }
@@ -1033,9 +1490,11 @@ export async function upscaleMedia(options: {
       '-c:v',
       'libx264',
       '-preset',
-      'fast',
+      'ultrafast',
       '-crf',
-      '17',
+      '22',
+      '-threads',
+      '0',
       '-pix_fmt',
       'yuv420p',
       '-movflags',
@@ -1085,6 +1544,10 @@ export async function muxAudioOntoVideo(options: {
     'aac',
     '-b:a',
     '192k',
+    '-ar',
+    '48000',
+    '-ac',
+    '2',
     '-movflags',
     '+faststart',
     out.filePath

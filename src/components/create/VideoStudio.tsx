@@ -4,11 +4,13 @@ import {
   Film,
   Layers,
   Loader2,
+  Play,
   Plus,
   Sparkles,
   Trash2,
   Upload,
   Volume2,
+  Zap,
 } from 'lucide-react';
 import {
   type StudioJob,
@@ -47,6 +49,15 @@ const IMAGE_BACKENDS = [
 
 const ASPECT_RATIOS = ['16:9', '9:16', '4:3', '3:4', '1:1', '2:3', '3:2', '21:9'];
 const RESOLUTIONS = ['360p', '540p', '720p', '1080p', '4K'];
+const DURATION_PRESETS: Array<{ sec: number; label: string }> = [
+  { sec: 5, label: '5s' },
+  { sec: 10, label: '10s' },
+  { sec: 15, label: '15s' },
+  { sec: 30, label: '30s' },
+  { sec: 60, label: '60s (1m)' },
+  { sec: 120, label: '120s (2m)' },
+  { sec: 180, label: '180s (3m)' },
+];
 const CAMERAS = [
   { id: 'slow-push-in', label: 'Slow Push-In' },
   { id: 'pull-out', label: 'Pull-Out' },
@@ -81,8 +92,9 @@ export const VideoStudio: React.FC = () => {
     'A lone espresso bar barista pouring latte art inside a rain-streaked obsidian jazz lounge at midnight, warm tungsten bokeh, 35mm cinema'
   );
   const [aspectRatio, setAspectRatio] = useState('16:9');
-  const [resolution, setResolution] = useState('1080p');
-  const [durationSec, setDurationSec] = useState(5);
+  const [speedMode, setSpeedMode] = useState<'turbo' | 'quality'>('turbo');
+  const [resolution, setResolution] = useState('720p');
+  const [durationSec, setDurationSec] = useState(15);
   const [camera, setCamera] = useState('slow-push-in');
   const [motionStrength, setMotionStrength] = useState(0.7);
   const [multiShot, setMultiShot] = useState(false);
@@ -173,6 +185,7 @@ export const VideoStudio: React.FC = () => {
             imageModel,
             aspectRatio,
             resolution,
+            speedMode,
             durationSec,
             camera,
             multiShot,
@@ -195,6 +208,7 @@ export const VideoStudio: React.FC = () => {
             model,
             aspectRatio,
             resolution,
+            speedMode,
             durationSec,
             camera,
             motionStrength,
@@ -277,9 +291,30 @@ export const VideoStudio: React.FC = () => {
     }
   };
 
+  const handleResumeJob = async (jobId: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const resumed = await submitStudioJob(
+        `/api/v2/jobs/${encodeURIComponent(jobId)}/resume`,
+        { allowStaticFallback: store.storyboardPreviewMode },
+        setLiveJob
+      );
+      setLiveJob(resumed);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Resume failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const recentVideos = store.jobs.filter(
     (j) => j.status === 'completed' && j.outputUrl && j.outputUrl.endsWith('.mp4')
   );
+
+  const isLiveResumable = Boolean(liveJob?.metadata?.resumable);
+  const liveStatusNote =
+    typeof liveJob?.metadata?.statusNote === 'string' ? liveJob.metadata.statusNote : '';
 
   return (
     <div className="cg-col" style={{ gap: 16 }}>
@@ -287,7 +322,7 @@ export const VideoStudio: React.FC = () => {
         <div>
           <h1 className="cg-h1">Video Generation &amp; Scene Control</h1>
           <div className="cg-muted">
-            Cinegen V6, C1, v4.5–v5.6 Fast &amp; Multi-Model Hub — 1s–15s, 360p–4K Ultra HD, Native Sync Audio, Unlimited Batch.
+            Lightricks LTX-2-3 + LTX-Distilled Fast ZeroGPU — 5s–180s (3m) Auto-Chained, 360p–4K Ultra HD, Native Sync Audio, Resumable Checkpoints.
           </div>
         </div>
         <div className="cg-row">
@@ -742,55 +777,97 @@ export const VideoStudio: React.FC = () => {
             </div>
           </div>
 
-          {/* Resolution */}
-          <div className="cg-field">
-            <label className="cg-label">Resolution (360p – 4K Ultra HD Unlocked)</label>
-            <div className="cg-row">
-              {RESOLUTIONS.map((res) => (
+          {/* Speed Mode + Resolution */}
+          <div className="cg-grid-equal">
+            <div className="cg-field">
+              <label className="cg-label">Render Speed Mode</label>
+              <div className="cg-row">
                 <button
-                  key={res}
                   type="button"
-                  className={`cg-chip ${resolution === res ? 'active' : ''}`}
-                  onClick={() => setResolution(res)}
+                  className={`cg-chip ${speedMode === 'turbo' ? 'active' : ''}`}
+                  onClick={() => {
+                    setSpeedMode('turbo');
+                    setResolution('720p');
+                  }}
                 >
-                  {res}
+                  <Zap size={12} /> Turbo (720p Fast)
+                </button>
+                <button
+                  type="button"
+                  className={`cg-chip ${speedMode === 'quality' ? 'active' : ''}`}
+                  onClick={() => {
+                    setSpeedMode('quality');
+                    setResolution('1080p');
+                  }}
+                >
+                  <Sparkles size={12} /> Quality (1080p+)
+                </button>
+              </div>
+            </div>
+
+            <div className="cg-field">
+              <label className="cg-label">Resolution (360p – 4K Unlocked)</label>
+              <div className="cg-row">
+                {RESOLUTIONS.map((res) => (
+                  <button
+                    key={res}
+                    type="button"
+                    className={`cg-chip ${resolution === res ? 'active' : ''}`}
+                    onClick={() => setResolution(res)}
+                  >
+                    {res}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Duration Presets (5s – 180s) + Batch */}
+          <div className="cg-field">
+            <div className="cg-between">
+              <label className="cg-label">Duration Presets (5s – 180s / 3m Auto-Chained)</label>
+              <span className="cg-badge cg-badge-amber">
+                {durationSec >= 60
+                  ? `${durationSec}s (${(durationSec / 60).toFixed(durationSec % 60 === 0 ? 0 : 1)}m)`
+                  : `${durationSec}s`}
+              </span>
+            </div>
+            <div className="cg-row" style={{ gap: 6, flexWrap: 'wrap' }}>
+              {DURATION_PRESETS.map((p) => (
+                <button
+                  key={p.sec}
+                  type="button"
+                  className={`cg-chip ${durationSec === p.sec ? 'active' : ''}`}
+                  onClick={() => setDurationSec(p.sec)}
+                >
+                  {p.label}
                 </button>
               ))}
             </div>
+            <input
+              type="range"
+              className="cg-range"
+              min={5}
+              max={180}
+              step={5}
+              value={Math.max(5, Math.min(180, durationSec))}
+              onChange={(e) => setDurationSec(Number(e.target.value))}
+            />
           </div>
 
-          {/* Duration + Batch */}
-          <div className="cg-grid-equal">
+          {mode === 'text' && (
             <div className="cg-field">
-              <div className="cg-between">
-                <label className="cg-label">Duration (1s – 15s)</label>
-                <span className="cg-badge cg-badge-amber">{durationSec}s</span>
-              </div>
+              <label className="cg-label">Batch Count (Unlimited)</label>
               <input
-                type="range"
-                className="cg-range"
+                type="number"
+                className="cg-input"
                 min={1}
-                max={15}
-                step={1}
-                value={durationSec}
-                onChange={(e) => setDurationSec(Number(e.target.value))}
+                max={50}
+                value={batchCount}
+                onChange={(e) => setBatchCount(Math.max(1, Number(e.target.value) || 1))}
               />
             </div>
-
-            {mode === 'text' && (
-              <div className="cg-field">
-                <label className="cg-label">Batch Count (Unlimited)</label>
-                <input
-                  type="number"
-                  className="cg-input"
-                  min={1}
-                  max={50}
-                  value={batchCount}
-                  onChange={(e) => setBatchCount(Math.max(1, Number(e.target.value) || 1))}
-                />
-              </div>
-            )}
-          </div>
+          )}
 
           {/* Toggles */}
           <div className="cg-row" style={{ gap: 14 }}>
@@ -862,8 +939,36 @@ export const VideoStudio: React.FC = () => {
             <div className="cg-col">
               <div className="cg-between">
                 <span className="cg-h2">Latest Render Output</span>
-                <VideoEngineBadgePill engine={liveJob.renderBackend || liveJob.model} />
+                <div className="cg-row" style={{ gap: 8 }}>
+                  {isLiveResumable && (
+                    <button
+                      type="button"
+                      className="cg-btn cg-btn-primary cg-btn-sm"
+                      disabled={busy}
+                      onClick={() => handleResumeJob(liveJob.id)}
+                    >
+                      {busy ? <Loader2 size={13} /> : <Play size={13} />}
+                      Resume Remaining
+                    </button>
+                  )}
+                  <VideoEngineBadgePill engine={liveJob.renderBackend || liveJob.model} />
+                </div>
               </div>
+              {isLiveResumable && liveStatusNote && (
+                <div className="cg-warning-banner" role="status" style={{ padding: '10px 12px' }}>
+                  <div className="cg-between" style={{ gap: 10, flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: 12.5, color: '#FDE6C4' }}>{liveStatusNote}</span>
+                    <button
+                      type="button"
+                      className="cg-btn cg-btn-primary cg-btn-sm"
+                      disabled={busy}
+                      onClick={() => handleResumeJob(liveJob.id)}
+                    >
+                      <Play size={12} /> Resume
+                    </button>
+                  </div>
+                </div>
+              )}
               {liveJob.assets.map((asset, idx) => (
                 <MediaCard
                   key={idx}
@@ -894,16 +999,28 @@ export const VideoStudio: React.FC = () => {
               <div className="cg-h2">Recent Video Renders</div>
               <div className="cg-grid-equal">
                 {recentVideos.slice(0, 4).map((job) => (
-                  <MediaCard
-                    key={job.id}
-                    url={job.outputUrl!}
-                    type="video"
-                    title={job.title}
-                    subtitle={normalizeVideoEngineBadge(job.renderBackend) || job.model}
-                    engineBadge={job.renderBackend}
-                    thumbnailUrl={job.thumbnailUrl}
-                    compact
-                  />
+                  <div key={job.id} className="cg-col" style={{ gap: 6 }}>
+                    <MediaCard
+                      url={job.outputUrl!}
+                      type="video"
+                      title={job.title}
+                      subtitle={normalizeVideoEngineBadge(job.renderBackend) || job.model}
+                      engineBadge={job.renderBackend}
+                      thumbnailUrl={job.thumbnailUrl}
+                      compact
+                    />
+                    {Boolean(job.metadata?.resumable) && (
+                      <button
+                        type="button"
+                        className="cg-btn cg-btn-primary cg-btn-sm"
+                        disabled={busy}
+                        onClick={() => handleResumeJob(job.id)}
+                      >
+                        <Play size={12} /> Resume ({Number(job.metadata?.completedDuration || 0).toFixed(1)}s /{' '}
+                        {Number(job.metadata?.requestedDuration || 0).toFixed(0)}s)
+                      </button>
+                    )}
+                  </div>
                 ))}
               </div>
             </div>

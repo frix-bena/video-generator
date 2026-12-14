@@ -11,6 +11,7 @@ import {
 } from '../config/env.ts';
 import {
   type CameraMovement,
+  type SpeedMode,
   type TransitionType,
   type VideoRestyleKey,
   TTS_SPEAKER_PROFILES,
@@ -31,6 +32,7 @@ import {
   stitchClipsWithXfade,
   upscaleMedia,
 } from '../services/ffmpegStudio.ts';
+import { loadChainCheckpoint, runVideoChain } from '../services/videoChainEngine.ts';
 import {
   type ReferenceAttachment,
   analyzeReferencesWithSuperVL,
@@ -320,8 +322,119 @@ export function createApiV2Router(): express.Router {
     jobManager.subscribeSse(String(req.params.id), res);
   });
 
+  post('/jobs/:id/resume', async (req: Request, res: Response) => {
+    const jobId = String(req.params.id);
+    const job = jobManager.getJob(jobId);
+    if (!job) {
+      res.status(404).json({ error: `Job not found: ${jobId}` });
+      return;
+    }
+    if (job.status === 'running') {
+      sendJobResponse(req, res, job);
+      return;
+    }
+
+    const checkpoint = await loadChainCheckpoint(jobId);
+    if (!checkpoint) {
+      res.status(400).json({
+        error: `No resumable film checkpoint found for job ${jobId} (expected outputs/films/${jobId}/checkpoint.json)`,
+      });
+      return;
+    }
+
+    const allowStaticFallback =
+      req.body?.allowStaticFallback !== undefined
+        ? parseAllowStaticFallback(req.body || {})
+        : checkpoint.allowStaticFallback;
+
+    const finalJob = await jobManager.runJob(
+      job,
+      async (report) => {
+        const result = await runVideoChain(
+          {
+            jobId: job.id,
+            mode: checkpoint.mode,
+            prompt: checkpoint.prompt,
+            requestedDuration: checkpoint.requestedDuration,
+            aspectRatio: checkpoint.aspectRatio,
+            resolution: checkpoint.resolution,
+            speedMode: checkpoint.speedMode,
+            camera: checkpoint.camera,
+            motionStrength: checkpoint.motionStrength,
+            multiShot: checkpoint.multiShot,
+            nativeAudio: checkpoint.nativeAudio,
+            vfx: checkpoint.vfx,
+            restyle: checkpoint.restyle,
+            styleNotes: checkpoint.styleNotes,
+            visualAnchors: checkpoint.visualAnchors,
+            projectMemory: checkpoint.projectMemory,
+            model: checkpoint.model,
+            imageModel: checkpoint.imageModel,
+            initialImagePath: checkpoint.initialImagePath,
+            initialImageUrl: checkpoint.initialImageUrl,
+            allowStaticFallback,
+            report,
+          },
+          checkpoint
+        );
+
+        return {
+          outputUrl: result.url,
+          thumbnailUrl: result.thumbnailUrl,
+          renderBackend: result.renderBackend,
+          assets: [
+            {
+              url: result.url,
+              filePath: result.filePath,
+              mimeType: 'video/mp4',
+              type: 'video',
+              label: result.partial
+                ? `${result.plan.title} (Partial ${result.completedDuration.toFixed(1)}s / ${result.requestedDuration}s)`
+                : result.plan.title,
+              aspectRatio: checkpoint.aspectRatio,
+              resolution: checkpoint.resolution,
+              duration: result.duration,
+              width: result.width,
+              height: result.height,
+            },
+          ],
+          metadata: {
+            plan: result.plan,
+            aspectRatio: checkpoint.aspectRatio,
+            resolution: checkpoint.resolution,
+            durationSec: checkpoint.requestedDuration,
+            requestedDuration: result.requestedDuration,
+            completedDuration: result.completedDuration,
+            nativeAudio: checkpoint.nativeAudio,
+            speedMode: checkpoint.speedMode,
+            hasAudio: result.hasAudio,
+            audioCodec: result.audioCodec,
+            spaceId: result.spaceId,
+            filmDir: result.filmDir,
+            clips: result.clips.map((c) => ({
+              index: c.index,
+              url: c.url,
+              duration: c.duration,
+              renderBackend: c.renderBackend,
+              spaceId: c.spaceId,
+            })),
+            partial: result.partial,
+            resumable: result.resumable,
+            statusNote: result.statusNote,
+            renderTimeSec: result.renderTimeSec,
+            providerAttempts: result.providerAttempts,
+            resumedAt: new Date().toISOString(),
+          },
+        };
+      },
+      shouldWait(req)
+    );
+
+    sendJobResponse(req, res, finalJob);
+  });
+
   // =========================================================================
-  // 1. TEXT-TO-VIDEO (Single-Shot, Multi-Shot, C1 Storyboard-to-Video, Batch)
+  // 1. TEXT-TO-VIDEO (Single-Shot, Multi-Shot, Chained Long-Form 1s-180s, Batch)
   // =========================================================================
   post('/video/text', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
@@ -333,8 +446,12 @@ export function createApiV2Router(): express.Router {
 
     const model = String(body.model || 'cinegen-v6');
     const aspectRatio = String(body.aspectRatio || '16:9');
-    const resolution = String(body.resolution || '1080p');
-    const durationSec = Math.max(1, Math.min(15, Number(body.durationSec ?? body.duration) || 5));
+    const speedMode: SpeedMode =
+      String(body.speedMode ?? body.speed ?? 'turbo').toLowerCase() === 'quality'
+        ? 'quality'
+        : 'turbo';
+    const resolution = String(body.resolution || (speedMode === 'turbo' ? '720p' : '1080p'));
+    const durationSec = Math.max(1, Math.min(180, Number(body.durationSec ?? body.duration) || 5));
     const camera = (body.camera as CameraMovement) || 'slow-push-in';
     const multiShot = parseBool(body.multiShot, false);
     const nativeAudio = parseBool(body.nativeAudio ?? body.audio, true);
@@ -355,7 +472,18 @@ export function createApiV2Router(): express.Router {
       prompt,
       model,
       webhookUrl,
-      metadata: { aspectRatio, resolution, durationSec, camera, multiShot, nativeAudio, batchCount, vfx },
+      metadata: {
+        aspectRatio,
+        resolution,
+        durationSec,
+        requestedDuration: durationSec,
+        speedMode,
+        camera,
+        multiShot,
+        nativeAudio,
+        batchCount,
+        vfx,
+      },
     });
 
     const finalJob = await jobManager.runJob(
@@ -363,7 +491,7 @@ export function createApiV2Router(): express.Router {
       async (report) => {
         let visualAnchors = '';
         if (storyboardInput) {
-          report(12, 'Analyzing uploaded Storyboard grid with Nemotron Super VL...');
+          report(6, 'Analyzing uploaded Storyboard grid with Nemotron Super VL...');
           const sbPath = await resolveMediaToLocalFile(storyboardInput, 'storyboard', 'png');
           const vl = await analyzeReferencesWithSuperVL({
             attachments: [{ role: 'storyboard', filePath: sbPath }],
@@ -375,94 +503,62 @@ export function createApiV2Router(): express.Router {
         const assets: MediaAsset[] = [];
         let primaryUrl = '';
         let primaryThumb = '';
-        let renderBackend = 'storyboard-preview';
-        let lastPlan: unknown = null;
+        let renderBackend = 'ltx-2-3';
+        let lastResult: Awaited<ReturnType<typeof runVideoChain>> | null = null;
 
         for (let b = 0; b < batchCount; b++) {
-          const basePct = Math.round((b / batchCount) * 85);
-          report(basePct + 12, `Planning director shots (Take ${b + 1}/${batchCount})...`);
+          const takeStart = Math.round(5 + (b / batchCount) * 90);
+          const takeSpan = Math.max(10, Math.round(90 / batchCount));
+          const takePrompt = batchCount > 1 ? `${prompt} (Cinematic variation ${b + 1})` : prompt;
 
-          const plan = await planDirectorShots({
-            prompt: batchCount > 1 ? `${prompt} (Cinematic variation ${b + 1})` : prompt,
-            durationSec,
-            multiShot,
+          const result = await runVideoChain({
+            jobId: job.id,
+            filmSubdir: b === 0 ? undefined : `take_${b + 1}`,
+            mode: 'text',
+            prompt: takePrompt,
+            requestedDuration: durationSec,
+            aspectRatio,
+            resolution,
+            speedMode,
             camera,
-            styleNotes: [styleNotes, vfx ? `VFX: ${vfx}` : ''].filter(Boolean).join('. '),
+            multiShot,
+            nativeAudio,
+            vfx,
+            styleNotes,
             visualAnchors,
             projectMemory,
-            modelPreset: model,
+            model,
+            imageModel,
+            allowStaticFallback,
+            report,
+            progressStart: takeStart,
+            progressSpan: takeSpan,
           });
-          lastPlan = plan;
 
-          const shotPaths: string[] = [];
-          let takeThumb = '';
-
-          for (let i = 0; i < plan.shots.length; i++) {
-            const shot = plan.shots[i];
-            report(
-              basePct + 25 + Math.round(((i + 1) / plan.shots.length) * (55 / batchCount)),
-              `Rendering shot ${i + 1}/${plan.shots.length}: ${shot.shotType}...`
-            );
-            const clip = await generateVideoSegmentFromKeyframe({
-              prompt: shot.keyframePrompt,
-              durationSec: shot.durationSec,
-              aspectRatio,
-              resolution,
-              camera: shot.camera || camera,
-              vfx,
-              audioCue: nativeAudio ? shot.audioCue || plan.ambientAudioCue : undefined,
-              imageModel,
-              outputPrefix: `t2v_b${b}_s${i}`,
-              allowStaticFallback,
-            });
-            shotPaths.push(clip.filePath);
-            if (!takeThumb) takeThumb = clip.thumbnailUrl;
-            renderBackend = clip.renderBackend;
-          }
-
-          let finalClipPath = shotPaths[0];
-          let finalClipUrl = filePathToOutputUrl(shotPaths[0]);
-          let finalW = 1280;
-          let finalH = 720;
-          let finalDur = durationSec;
-
-          if (shotPaths.length > 1) {
-            report(basePct + 82, 'Stitching multi-shot cuts with xfade transitions...');
-            const stitched = await stitchClipsWithXfade(
-              shotPaths,
-              plan.shots.slice(0, -1).map((s) => s.transitionToNext),
-              aspectRatio,
-              resolution,
-              `t2v_master_b${b}`
-            );
-            finalClipPath = stitched.filePath;
-            finalClipUrl = stitched.url;
-            finalW = stitched.width;
-            finalH = stitched.height;
-            finalDur = stitched.duration;
-          } else {
-            const info = await probeMedia(finalClipPath);
-            finalW = info.width;
-            finalH = info.height;
-            finalDur = info.duration;
-          }
+          lastResult = result;
+          renderBackend = result.renderBackend;
 
           if (!primaryUrl) {
-            primaryUrl = finalClipUrl;
-            primaryThumb = takeThumb;
+            primaryUrl = result.url;
+            primaryThumb = result.thumbnailUrl;
           }
 
           assets.push({
-            url: finalClipUrl,
-            filePath: finalClipPath,
+            url: result.url,
+            filePath: result.filePath,
             mimeType: 'video/mp4',
             type: 'video',
-            label: batchCount > 1 ? `Take ${b + 1}` : plan.title,
+            label:
+              batchCount > 1
+                ? `Take ${b + 1}${result.partial ? ` (Partial ${result.completedDuration.toFixed(1)}s)` : ''}`
+                : result.partial
+                ? `${result.plan.title} (Partial ${result.completedDuration.toFixed(1)}s / ${durationSec}s)`
+                : result.plan.title,
             aspectRatio,
             resolution,
-            duration: finalDur,
-            width: finalW,
-            height: finalH,
+            duration: result.duration,
+            width: result.width,
+            height: result.height,
           });
         }
 
@@ -471,7 +567,33 @@ export function createApiV2Router(): express.Router {
           thumbnailUrl: primaryThumb,
           renderBackend,
           assets,
-          metadata: { plan: lastPlan, aspectRatio, resolution, durationSec, nativeAudio, batchCount },
+          metadata: {
+            plan: lastResult?.plan,
+            aspectRatio,
+            resolution,
+            durationSec,
+            requestedDuration: durationSec,
+            completedDuration: lastResult?.completedDuration ?? durationSec,
+            nativeAudio,
+            speedMode,
+            batchCount,
+            hasAudio: lastResult?.hasAudio,
+            audioCodec: lastResult?.audioCodec,
+            spaceId: lastResult?.spaceId,
+            filmDir: lastResult?.filmDir,
+            clips: lastResult?.clips.map((c) => ({
+              index: c.index,
+              url: c.url,
+              duration: c.duration,
+              renderBackend: c.renderBackend,
+              spaceId: c.spaceId,
+            })),
+            partial: lastResult?.partial ?? false,
+            resumable: lastResult?.resumable ?? false,
+            statusNote: lastResult?.statusNote,
+            renderTimeSec: lastResult?.renderTimeSec,
+            providerAttempts: lastResult?.providerAttempts,
+          },
         };
       },
       shouldWait(req)
@@ -481,7 +603,7 @@ export function createApiV2Router(): express.Router {
   });
 
   // =========================================================================
-  // 2. IMAGE-TO-VIDEO
+  // 2. IMAGE-TO-VIDEO (Chained Duration Enforcement 1s-180s + Resumable)
   // =========================================================================
   post('/video/image', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
@@ -495,8 +617,12 @@ export function createApiV2Router(): express.Router {
     const prompt = String(body.prompt || 'Bring this frame to life with smooth cinematic motion');
     const model = String(body.model || 'cinegen-v6');
     const aspectRatio = String(body.aspectRatio || '16:9');
-    const resolution = String(body.resolution || '1080p');
-    const durationSec = Math.max(1, Math.min(15, Number(body.durationSec ?? body.duration) || 5));
+    const speedMode: SpeedMode =
+      String(body.speedMode ?? body.speed ?? 'turbo').toLowerCase() === 'quality'
+        ? 'quality'
+        : 'turbo';
+    const resolution = String(body.resolution || (speedMode === 'turbo' ? '720p' : '1080p'));
+    const durationSec = Math.max(1, Math.min(180, Number(body.durationSec ?? body.duration) || 5));
     const camera = (body.camera as CameraMovement) || 'slow-push-in';
     const motionStrength = Math.max(0.1, Math.min(1.5, Number(body.motionStrength) || 0.7));
     const nativeAudio = parseBool(body.nativeAudio ?? body.audio, true);
@@ -509,50 +635,93 @@ export function createApiV2Router(): express.Router {
       prompt,
       model,
       webhookUrl: body.webhookUrl ? String(body.webhookUrl) : undefined,
-      metadata: { aspectRatio, resolution, durationSec, camera, motionStrength, nativeAudio },
+      metadata: {
+        aspectRatio,
+        resolution,
+        durationSec,
+        requestedDuration: durationSec,
+        speedMode,
+        camera,
+        motionStrength,
+        nativeAudio,
+      },
     });
 
     const finalJob = await jobManager.runJob(
       job,
       async (report) => {
-        report(15, 'Loading source keyframe...');
+        report(6, 'Loading source keyframe...');
         const localPath = await resolveMediaToLocalFile(imageInput, 'i2v_src', 'png');
         const localUrl = filePathToOutputUrl(localPath);
 
-        report(45, 'Animating image with video diffusion pipeline...');
-        const clip = await generateVideoSegmentFromKeyframe({
+        const result = await runVideoChain({
+          jobId: job.id,
+          mode: 'image',
           prompt,
-          keyframePath: localPath,
-          keyframeUrl: localUrl,
-          durationSec,
+          requestedDuration: durationSec,
           aspectRatio,
           resolution,
+          speedMode,
           camera,
           motionStrength,
+          multiShot: false,
+          nativeAudio,
           vfx,
-          audioCue: nativeAudio ? prompt : undefined,
-          outputPrefix: 'i2v',
+          model,
+          initialImagePath: localPath,
+          initialImageUrl: localUrl,
           allowStaticFallback,
+          report,
+          progressStart: 10,
+          progressSpan: 86,
         });
 
         return {
-          outputUrl: clip.url,
-          thumbnailUrl: localUrl,
-          renderBackend: clip.renderBackend,
+          outputUrl: result.url,
+          thumbnailUrl: result.thumbnailUrl || localUrl,
+          renderBackend: result.renderBackend,
           assets: [
             {
-              url: clip.url,
-              filePath: clip.filePath,
+              url: result.url,
+              filePath: result.filePath,
               mimeType: 'video/mp4',
               type: 'video',
+              label: result.partial
+                ? `I2V (Partial ${result.completedDuration.toFixed(1)}s / ${durationSec}s)`
+                : result.plan.title,
               aspectRatio,
               resolution,
-              duration: clip.duration,
-              width: clip.width,
-              height: clip.height,
+              duration: result.duration,
+              width: result.width,
+              height: result.height,
             },
           ],
-          metadata: { fallbackReason: clip.fallbackReason },
+          metadata: {
+            plan: result.plan,
+            aspectRatio,
+            resolution,
+            durationSec,
+            requestedDuration: durationSec,
+            completedDuration: result.completedDuration,
+            nativeAudio,
+            speedMode,
+            hasAudio: result.hasAudio,
+            audioCodec: result.audioCodec,
+            spaceId: result.spaceId,
+            filmDir: result.filmDir,
+            clips: result.clips.map((c) => ({
+              index: c.index,
+              url: c.url,
+              duration: c.duration,
+              renderBackend: c.renderBackend,
+              spaceId: c.spaceId,
+            })),
+            partial: result.partial,
+            resumable: result.resumable,
+            statusNote: result.statusNote,
+            renderTimeSec: result.renderTimeSec,
+            providerAttempts: result.providerAttempts,
+          },
         };
       },
       shouldWait(req)

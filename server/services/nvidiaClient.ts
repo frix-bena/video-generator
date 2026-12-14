@@ -15,6 +15,7 @@ import {
 } from './hfSpacesVideo.ts';
 import {
   type CameraMovement,
+  type SpeedMode,
   type SubtitleSegment,
   type VideoRestyleKey,
   applyVideoRestyle,
@@ -24,6 +25,7 @@ import {
   generateProceduralSfx,
   makeOutputPath,
   muxAudioOntoVideo,
+  normalizeVideoClipFast,
   probeMedia,
   runFfmpeg,
   saveBase64ToOutput,
@@ -76,7 +78,10 @@ export type VideoEngineBadge =
   | 'wan-2.1-i2v'
   | 'kling-v1.6'
   | 'minimax/video-01'
+  | 'ltx-2-3'
   | 'ltx-video-distilled'
+  | 'wan-2.2-fast'
+  | 'wan-2.1-fast'
   | 'wan-2.1'
   | 'nvidia-hosted-video'
   | 'storyboard-preview';
@@ -104,6 +109,10 @@ export interface GeneratedVideoClipResult {
   width: number;
   height: number;
   duration: number;
+  hasAudio?: boolean;
+  preservedNativeAudio?: boolean;
+  maxChunkDurationSec?: number;
+  spaceId?: string;
   renderBackend: VideoEngineBadge;
   keyframeModel: string;
   videoModelAttempted: string;
@@ -231,6 +240,7 @@ export async function planDirectorShots(params: {
   prompt: string;
   durationSec: number;
   multiShot: boolean;
+  desiredShotCount?: number;
   camera?: CameraMovement;
   styleNotes?: string;
   visualAnchors?: string;
@@ -238,22 +248,34 @@ export async function planDirectorShots(params: {
   modelPreset?: string;
 }): Promise<DirectorPlan> {
   const env = getEnv();
-  const totalDur = Math.max(1, Math.min(15, Math.round(params.durationSec || 5)));
-  const desiredShots = params.multiShot ? Math.min(4, Math.max(2, Math.round(totalDur / 3))) : 1;
+  const totalDur = Math.max(1, Math.min(180, Math.round(params.durationSec || 5)));
+  const desiredShots = params.desiredShotCount
+    ? Math.max(1, Math.min(24, Math.round(params.desiredShotCount)))
+    : params.multiShot
+    ? Math.min(24, Math.max(2, Math.ceil(totalDur / 8)))
+    : totalDur > 10
+    ? Math.min(24, Math.ceil(totalDur / 8))
+    : 1;
 
   const systemPrompt = [
     'You are the Cinegen Studio Film Director.',
     'Output ONLY valid JSON matching this schema:',
-    '{"title":"short title","styleNotes":"lighting/lens/color notes","ambientAudioCue":"concise ambient SFX cue","shots":[{"shotNumber":1,"shotType":"Wide Establishing|Medium Action|Close-Up Reaction|Transition Cut","durationSec":5,"camera":"slow-push-in|pull-out|handheld-tracking|360-orbit|pan-left|pan-right|tilt-up|tilt-down|low-angle-hero|aerial-drone|fpv-pov","lightingAndLens":"35mm anamorphic...","keyframePrompt":"vivid visual image prompt <= 620 chars","audioCue":"foley/ambient cue","dialogue":"optional short spoken line","transitionToNext":"cut|dissolve|fade|wipeleft|wiperight|zoomin|whip-pan"}]}',
+    '{"title":"short title","styleNotes":"lighting/lens/color notes","ambientAudioCue":"concise ambient SFX cue","shots":[{"shotNumber":1,"shotType":"Wide Establishing|Medium Action|Close-Up Reaction|Transition Cut","durationSec":8,"camera":"slow-push-in|pull-out|handheld-tracking|360-orbit|pan-left|pan-right|tilt-up|tilt-down|low-angle-hero|aerial-drone|fpv-pov","lightingAndLens":"35mm anamorphic...","keyframePrompt":"vivid visual continuation motion prompt <= 420 chars","audioCue":"foley/ambient cue","dialogue":"optional short spoken line","transitionToNext":"cut|dissolve|fade|wipeleft|wiperight|zoomin|whip-pan"}]}',
     'CRITICAL RULES:',
-    '- Every keyframePrompt MUST be <= 620 characters, concrete visual imagery, zero "data:" substrings.',
-    '- Keep character, outfit, product, and environment strictly consistent across all shots.',
-    `- Return exactly ${desiredShots} shot(s) whose durationSec sums to ${totalDur}.`,
+    '- Every keyframePrompt MUST be <= 420 characters, concrete visual action & continuous camera motion, zero "data:" substrings.',
+    '- Keep character, outfit, product, and environment strictly consistent across all consecutive beats.',
+    `- Return exactly ${desiredShots} beat(s) whose durationSec sums to ${totalDur}.`,
   ].join('\n');
 
   const userParts = [
     `Concept: ${params.prompt}`,
-    `Total duration: ${totalDur}s | Mode: ${params.multiShot ? 'Multi-Shot Cinematic Sequence' : 'Single-Shot'}`,
+    `Total duration: ${totalDur}s | Mode: ${
+      params.multiShot
+        ? 'Multi-Shot Cinematic Sequence'
+        : desiredShots > 1
+        ? 'Continuous Chained Long-Form Shot'
+        : 'Single-Shot'
+    }`,
     params.camera ? `Preferred camera: ${params.camera}` : '',
     params.modelPreset ? `Studio engine preset: ${params.modelPreset}` : '',
     params.styleNotes ? `Style/VFX notes: ${params.styleNotes}` : '',
@@ -271,7 +293,8 @@ export async function planDirectorShots(params: {
         { role: 'user', content: userParts },
       ],
       temperature: 0.45,
-      maxTokens: 1300,
+      maxTokens: Math.min(3600, Math.max(1200, desiredShots * 220)),
+      timeoutMs: 35_000,
     });
 
     const parsed = extractJsonBlock<{
@@ -287,7 +310,7 @@ export async function planDirectorShots(params: {
         shotType:
           (s.shotType as ShotPlanItem['shotType']) ||
           (idx === 0 ? 'Wide Establishing' : idx === 1 ? 'Medium Action' : 'Close-Up Reaction'),
-        durationSec: Math.max(1, Math.min(15, Number(s.durationSec) || Math.round(totalDur / desiredShots))),
+        durationSec: Math.max(1, Math.min(180, Number(s.durationSec) || Math.round(totalDur / desiredShots))),
         camera: (s.camera as CameraMovement) || params.camera || (idx === 0 ? 'slow-push-in' : 'handheld-tracking'),
         lightingAndLens: String(s.lightingAndLens || '35mm anamorphic, cinematic warm key light'),
         keyframePrompt: sanitizePrompt(
@@ -299,6 +322,24 @@ export async function planDirectorShots(params: {
         transitionToNext:
           (s.transitionToNext as ShotPlanItem['transitionToNext']) || (idx % 2 === 0 ? 'dissolve' : 'cut'),
       }));
+
+      // Pad if model returned fewer beats than requested
+      while (normalizedShots.length < desiredShots) {
+        const idx = normalizedShots.length;
+        normalizedShots.push({
+          shotNumber: idx + 1,
+          shotType: idx % 2 === 0 ? 'Medium Action' : 'Close-Up Reaction',
+          durationSec: Math.max(1, Math.round(totalDur / desiredShots)),
+          camera: params.camera || 'slow-push-in',
+          lightingAndLens: '35mm anamorphic, continuous lighting',
+          keyframePrompt: sanitizePrompt(
+            `Continuous visual progression beat ${idx + 1}: ${params.prompt}`,
+            650
+          ),
+          audioCue: String(parsed.ambientAudioCue || 'cinematic ambient pad'),
+          transitionToNext: 'cut',
+        });
+      }
 
       // Normalize total duration to exact requested seconds
       const sum = normalizedShots.reduce((acc, s) => acc + s.durationSec, 0);
@@ -840,9 +881,11 @@ async function finalizeDiffusionVideo(params: {
       '-c:v',
       'libx264',
       '-preset',
-      'medium',
+      'ultrafast',
       '-crf',
-      '18',
+      '22',
+      '-threads',
+      '0',
       '-pix_fmt',
       'yuv420p',
       '-movflags',
@@ -851,6 +894,10 @@ async function finalizeDiffusionVideo(params: {
       'aac',
       '-b:a',
       '192k',
+      '-ar',
+      '48000',
+      '-ac',
+      '2',
       mp4Out.filePath,
     ]);
     await fsp.unlink(currentPath).catch(() => {});
@@ -1827,12 +1874,17 @@ export async function generateVideoSegmentFromKeyframe(options: {
   durationSec: number;
   aspectRatio: string;
   resolution: string;
+  speedMode?: SpeedMode;
   camera?: CameraMovement;
   motionStrength?: number;
   vfx?: string;
   restyle?: VideoRestyleKey;
+  wantAudio?: boolean;
   audioCue?: string;
   audioPath?: string;
+  narrationText?: string;
+  preferredSpaceId?: string;
+  outputPath?: string;
   preferWorldModel?: boolean;
   imageModel?: string;
   seed?: number;
@@ -1901,7 +1953,7 @@ export async function generateVideoSegmentFromKeyframe(options: {
   });
   if (replicateResult) return replicateResult;
 
-  // Priority 4: Free Hugging Face ZeroGPU Spaces (Lightricks/ltx-video-distilled -> Wan-AI/Wan2.1 -> Fast Wan I2V)
+  // Priority 4: Free Hugging Face ZeroGPU Spaces (LTX-2-3 -> ltx-video-distilled -> Fast Wan I2V -> Wan2.1 last resort)
   let hfQuotaError: HfSpacesQuotaError | null = null;
   try {
     const hfResult = await generateVideoViaHfSpaces({
@@ -1912,10 +1964,15 @@ export async function generateVideoSegmentFromKeyframe(options: {
       durationSec: options.durationSec,
       aspectRatio: options.aspectRatio,
       resolution: options.resolution,
+      speedMode: options.speedMode,
       seed: options.seed,
       restyle: options.restyle,
+      wantAudio: options.wantAudio,
       audioCue: options.audioCue,
       audioPath: options.audioPath,
+      narrationText: options.narrationText,
+      preferredSpaceId: options.preferredSpaceId,
+      outputPath: options.outputPath,
       outputPrefix,
       attempts,
       ensureKeyframe:
@@ -1947,6 +2004,10 @@ export async function generateVideoSegmentFromKeyframe(options: {
       width: hfResult.width,
       height: hfResult.height,
       duration: hfResult.duration,
+      hasAudio: hfResult.hasAudio,
+      preservedNativeAudio: hfResult.preservedNativeAudio,
+      maxChunkDurationSec: hfResult.maxChunkDurationSec,
+      spaceId: hfResult.spaceId,
       renderBackend: hfResult.renderBackend,
       keyframeModel: hfResult.keyframeModel,
       videoModelAttempted: `${hfResult.spaceId}${hfResult.endpoint}`,

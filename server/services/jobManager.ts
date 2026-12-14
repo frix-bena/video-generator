@@ -174,7 +174,12 @@ class JobManager {
     const job = this.jobs.get(id);
     if (!job) return undefined;
 
-    if (patch.status !== undefined) job.status = patch.status;
+    if (patch.status !== undefined) {
+      job.status = patch.status;
+      if (patch.status === 'running' && patch.error === undefined) {
+        delete job.error;
+      }
+    }
     if (patch.progress !== undefined) job.progress = Math.min(100, Math.max(0, Math.round(patch.progress)));
     if (patch.stage !== undefined) job.stage = patch.stage;
     if (patch.renderBackend !== undefined) job.renderBackend = patch.renderBackend;

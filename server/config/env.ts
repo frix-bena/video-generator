@@ -444,18 +444,24 @@ function buildVideoDiffusionHealth(env: EnvConfig, comfyReachable: boolean): Vid
     {
       priority: 4,
       provider: 'hf-spaces-free',
-      engineBadge: 'ltx-video-distilled',
-      label: 'Hugging Face ZeroGPU Free (LTX-Video / Wan 2.1)',
+      engineBadge: 'ltx-2-3',
+      label: 'Hugging Face ZeroGPU Free (LTX-2-3 / LTX-Distilled / Fast Wan)',
       status: 'active',
       configured: true,
       active: true,
       envVar: 'HF_TOKEN',
-      endpoint: 'https://huggingface.co/spaces/Lightricks/ltx-video-distilled',
-      models: ['Lightricks/ltx-video-distilled', 'Wan-AI/Wan2.1', 'multimodalart/wan2-1-fast'],
+      endpoint: 'https://huggingface.co/spaces/Lightricks/LTX-2-3',
+      models: [
+        'Lightricks/LTX-2-3',
+        'Lightricks/ltx-video-distilled',
+        'zerogpu-aoti/wan2-2-fp8da-aoti-faster',
+        'multimodalart/wan2-1-fast',
+        'Wan-AI/Wan2.1',
+      ],
       keyPreview: hfTokenConfigured ? maskKey(env.hfToken) : 'free-anonymous',
       note: hfTokenConfigured
-        ? 'Active with HF_TOKEN for expanded ZeroGPU priority quota (LTX-Video Distilled + Wan 2.1).'
-        : 'Active zero-key by default via public ZeroGPU Spaces (add optional free HF_TOKEN in Backends & Keys for higher daily quota).',
+        ? 'Active with HF_TOKEN: Lightricks/LTX-2-3 (10s native audio) -> ltx-video-distilled (8.5s) -> fast Wan I2V.'
+        : 'Active zero-key by default via Lightricks/LTX-2-3 & distilled ZeroGPU Spaces (add free HF_TOKEN in Backends & Keys for higher quota).',
     },
     {
       priority: 5,
@@ -543,7 +549,7 @@ export function getProviderHealth(comfyReachableOverride?: boolean): ProviderHea
     unrestricted: true,
     watermarks: false,
     limits: {
-      durations: '1s-15s (+ continuous R2 World & unlimited extension)',
+      durations: '1s-180s (auto-chained multi-clip + continuous R2 World & unlimited extension)',
       resolutions: ['360p', '540p', '720p', '1080p', '4K'],
       aspectRatios: ['16:9', '9:16', '4:3', '3:4', '1:1', '2:3', '3:2', '21:9'],
       maxBatch: 'unlimited',

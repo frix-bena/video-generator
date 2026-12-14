@@ -26,10 +26,13 @@ export const VideoEngineBadgePill: React.FC<{ engine?: string; style?: React.CSS
   if (!normalized) return null;
   const isStoryboard = isStoryboardBadge(normalized);
   const isRealDiffusion = [
+    'ltx-2-3',
+    'ltx-video-distilled',
+    'wan-2.2-fast',
+    'wan-2.1-fast',
     'wan-2.1-t2v',
     'wan-2.1-i2v',
     'wan-2.1',
-    'ltx-video-distilled',
     'kling-v1.6',
     'minimax/video-01',
     'comfyui-local',
