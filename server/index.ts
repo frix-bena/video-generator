@@ -172,6 +172,11 @@ const server = app.listen(env.port, () => {
     `[${health.appName}] NVIDIA NIM Configured: ${health.nvidia.configured} (${health.nvidia.keyPreview})`
   );
   console.log(
+    `[${health.appName}] Video Diffusion: active=[${
+      health.videoDiffusion.activeEngines.join(', ') || 'none'
+    }] | allowStaticFallback=${health.videoDiffusion.allowStaticFfmpegFallback}`
+  );
+  console.log(
     `[${health.appName}] Engines: ffmpeg=${health.engines.ffmpeg.available} | ffprobe=${health.engines.ffprobe.available} | tts=${health.engines.ttsBackend}`
   );
 });

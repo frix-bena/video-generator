@@ -10,6 +10,7 @@ import {
   Workflow,
 } from 'lucide-react';
 import { dispatchTransfer } from '../../state/studioStore.ts';
+import { VideoEngineBadgePill, normalizeVideoEngineBadge } from './VideoEngineBanner.tsx';
 
 interface MediaCardProps {
   url: string;
@@ -17,6 +18,7 @@ interface MediaCardProps {
   title?: string;
   subtitle?: string;
   badge?: string;
+  engineBadge?: string;
   thumbnailUrl?: string;
   subtitleUrl?: string;
   compact?: boolean;
@@ -28,10 +30,12 @@ export const MediaCard: React.FC<MediaCardProps> = ({
   title,
   subtitle,
   badge,
+  engineBadge,
   thumbnailUrl,
   subtitleUrl,
   compact = false,
 }) => {
+  const normalizedEngine = normalizeVideoEngineBadge(engineBadge);
   return (
     <div className="cg-card cg-col" style={{ gap: 10 }}>
       <div
@@ -81,6 +85,17 @@ export const MediaCard: React.FC<MediaCardProps> = ({
           >
             {badge}
           </span>
+        )}
+        {normalizedEngine && (
+          <VideoEngineBadgePill
+            engine={normalizedEngine}
+            style={{
+              position: 'absolute',
+              top: 8,
+              right: 8,
+              backdropFilter: 'blur(6px)',
+            }}
+          />
         )}
       </div>
 

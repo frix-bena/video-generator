@@ -255,11 +255,21 @@ class JobManager {
         );
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err);
+        const errObj = err as { code?: string; attempts?: string[]; keyframeUrl?: string };
+        const metadataPatch: Record<string, unknown> | undefined =
+          errObj && (errObj.code || errObj.attempts || errObj.keyframeUrl)
+            ? {
+                ...(errObj.code ? { errorCode: errObj.code } : {}),
+                ...(errObj.attempts ? { providerAttempts: errObj.attempts } : {}),
+                ...(errObj.keyframeUrl ? { keyframePreviewUrl: errObj.keyframeUrl } : {}),
+              }
+            : undefined;
         return (
           this.updateJob(job.id, {
             status: 'failed',
             stage: 'Failed',
             error: message,
+            metadataPatch,
           }) || job
         );
       }

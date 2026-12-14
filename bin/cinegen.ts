@@ -127,6 +127,9 @@ async function main(): Promise<void> {
       batchCount: Number(flagStr(flags, 'batch', '1')),
       multiShot: flagBool(flags, 'multishot', false),
       camera: flagStr(flags, 'camera', 'slow-push-in'),
+      ...(flags['storyboard-preview'] !== undefined
+        ? { allowStaticFallback: flagBool(flags, 'storyboard-preview', false) }
+        : {}),
     };
     if (refs.length > 0) {
       payload.references = refs.map((r) => ({ role: 'character', url: r }));

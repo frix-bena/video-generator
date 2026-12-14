@@ -120,6 +120,25 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
             )}
             <span
               className={`cg-badge ${
+                store.providers?.videoDiffusion?.hasRealVideoBackend
+                  ? 'cg-badge-emerald'
+                  : 'cg-badge-amber'
+              }`}
+              title={
+                store.providers?.videoDiffusion?.warning ||
+                `Active video diffusion: ${store.providers?.videoDiffusion?.activeEngines.join(', ')}`
+              }
+            >
+              <Film size={12} />
+              Video Diffusion:{' '}
+              {store.providers?.videoDiffusion?.hasRealVideoBackend
+                ? store.providers.videoDiffusion.primaryEngine
+                : store.storyboardPreviewMode
+                ? 'storyboard-preview'
+                : 'Unconfigured'}
+            </span>
+            <span
+              className={`cg-badge ${
                 store.providers?.nvidia.configured ? 'cg-badge-emerald' : 'cg-badge-danger'
               }`}
             >
@@ -239,7 +258,9 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                             <AlertCircle size={11} color="#EF5350" />
                           )}
                           <span className="cg-small" style={{ fontSize: 10.5 }}>
-                            {job.model || job.kind}
+                            {job.renderBackend === 'nvidia-keyframe+ffmpeg-synthesis'
+                              ? 'storyboard-preview'
+                              : job.renderBackend || job.model || job.kind}
                           </span>
                         </div>
                       </div>

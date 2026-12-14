@@ -45,6 +45,31 @@ export interface StudioJob {
   error?: string;
 }
 
+export interface VideoDiffusionProviderClient {
+  priority: 1 | 2 | 3 | 4;
+  provider: 'comfyui' | 'fal' | 'replicate' | 'nvidia-hosted';
+  engineBadge: string;
+  label: string;
+  status: 'active' | 'unreachable' | 'unconfigured' | 'account-gated';
+  configured: boolean;
+  active: boolean;
+  envVar: string;
+  endpoint?: string;
+  models: string[];
+  keyPreview?: string;
+  note?: string;
+}
+
+export interface VideoDiffusionHealthClient {
+  hasRealVideoBackend: boolean;
+  primaryEngine: string;
+  activeEngines: string[];
+  unconfiguredEngines: string[];
+  allowStaticFfmpegFallback: boolean;
+  warning: string | null;
+  providers: VideoDiffusionProviderClient[];
+}
+
 export interface ProviderHealthClient {
   appName: string;
   unrestricted: boolean;
@@ -69,6 +94,7 @@ export interface ProviderHealthClient {
       world: string;
     };
   };
+  videoDiffusion?: VideoDiffusionHealthClient;
   engines: {
     ffmpeg: { available: boolean; version?: string };
     ffprobe: { available: boolean; version?: string };
@@ -122,6 +148,7 @@ export interface StudioState {
   projectMemory: ProjectMemory;
   agentOpen: boolean;
   transfer: TransferPayload | null;
+  storyboardPreviewMode: boolean;
 }
 
 const MEMORY_STORAGE_KEY = 'cinegen_studio_project_memory_v2';
@@ -155,6 +182,7 @@ let state: StudioState = {
   projectMemory: loadSavedMemory(),
   agentOpen: false,
   transfer: null,
+  storyboardPreviewMode: false,
 };
 
 const listeners = new Set<() => void>();
@@ -178,6 +206,10 @@ export function setAgentOpen(open: boolean) {
 
 export function toggleAgentDrawer() {
   setState({ agentOpen: !state.agentOpen });
+}
+
+export function setStoryboardPreviewMode(enabled: boolean) {
+  setState({ storyboardPreviewMode: enabled });
 }
 
 export function updateProjectMemory(patch: Partial<ProjectMemory>) {

@@ -3,7 +3,7 @@ import multer from 'multer';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { getEnv, getProviderHealth } from '../config/env.ts';
+import { getEnv, getProviderHealthAsync } from '../config/env.ts';
 import {
   type CameraMovement,
   type TransitionType,
@@ -127,13 +127,22 @@ function safeHandler(
   };
 }
 
+function parseAllowStaticFallback(body: Record<string, unknown>): boolean {
+  const raw =
+    body.allowStaticFallback ?? body.storyboardPreview ?? body.allowStaticFfmpegFallback;
+  return parseBool(raw, getEnv().allowStaticFfmpegFallback);
+}
+
 function sendJobResponse(req: Request, res: Response, job: StudioJob): void {
   if (job.status === 'failed') {
     const errMsg = job.error || 'Studio render pipeline failed';
-    res.status(500).json({
+    const errorCode =
+      typeof job.metadata?.errorCode === 'string' ? job.metadata.errorCode : undefined;
+    res.status(errorCode === 'NO_VIDEO_DIFFUSION_BACKEND' ? 503 : 500).json({
       ...job,
       jobId: job.id,
       error: errMsg,
+      errorCode,
       details: errMsg,
     });
     return;
@@ -205,9 +214,12 @@ export function createApiV2Router(): express.Router {
     });
   });
 
-  router.get('/providers', (_req: Request, res: Response) => {
-    res.json(getProviderHealth());
-  });
+  router.get(
+    '/providers',
+    safeHandler(async (_req: Request, res: Response) => {
+      res.json(await getProviderHealthAsync());
+    })
+  );
 
   router.get('/templates', (_req: Request, res: Response) => {
     res.json({
@@ -284,6 +296,7 @@ export function createApiV2Router(): express.Router {
     const projectMemory = body.projectMemory ? String(body.projectMemory) : undefined;
     const imageModel = body.imageModel ? String(body.imageModel) : undefined;
     const webhookUrl = body.webhookUrl ? String(body.webhookUrl) : undefined;
+    const allowStaticFallback = parseAllowStaticFallback(body);
 
     const storyboardFile = findUploadedFile(req, ['storyboard', 'storyboardImage']);
     const storyboardInput = storyboardFile?.path || (body.storyboardImage ? String(body.storyboardImage) : undefined);
@@ -314,7 +327,7 @@ export function createApiV2Router(): express.Router {
         const assets: MediaAsset[] = [];
         let primaryUrl = '';
         let primaryThumb = '';
-        let renderBackend = 'nvidia-keyframe+ffmpeg-synthesis';
+        let renderBackend = 'storyboard-preview';
         let lastPlan: unknown = null;
 
         for (let b = 0; b < batchCount; b++) {
@@ -352,6 +365,7 @@ export function createApiV2Router(): express.Router {
               audioCue: nativeAudio ? shot.audioCue || plan.ambientAudioCue : undefined,
               imageModel,
               outputPrefix: `t2v_b${b}_s${i}`,
+              allowStaticFallback,
             });
             shotPaths.push(clip.filePath);
             if (!takeThumb) takeThumb = clip.thumbnailUrl;
@@ -439,6 +453,7 @@ export function createApiV2Router(): express.Router {
     const motionStrength = Math.max(0.1, Math.min(1.5, Number(body.motionStrength) || 0.7));
     const nativeAudio = parseBool(body.nativeAudio ?? body.audio, true);
     const vfx = body.vfx ? String(body.vfx) : undefined;
+    const allowStaticFallback = parseAllowStaticFallback(body);
 
     const job = jobManager.createJob({
       kind: 'video-image',
@@ -456,7 +471,7 @@ export function createApiV2Router(): express.Router {
         const localPath = await resolveMediaToLocalFile(imageInput, 'i2v_src', 'png');
         const localUrl = filePathToOutputUrl(localPath);
 
-        report(45, 'Animating image with NVIDIA NIM & camera motion graph...');
+        report(45, 'Animating image with video diffusion pipeline...');
         const clip = await generateVideoSegmentFromKeyframe({
           prompt,
           keyframePath: localPath,
@@ -469,6 +484,7 @@ export function createApiV2Router(): express.Router {
           vfx,
           audioCue: nativeAudio ? prompt : undefined,
           outputPrefix: 'i2v',
+          allowStaticFallback,
         });
 
         return {
@@ -517,6 +533,7 @@ export function createApiV2Router(): express.Router {
     const resolution = String(body.resolution || '1080p');
     const durationSec = Math.max(2, Math.min(15, Number(body.durationSec ?? body.duration) || 6));
     const nativeAudio = parseBool(body.nativeAudio ?? body.audio, true);
+    const allowStaticFallback = parseAllowStaticFallback(body);
 
     const job = jobManager.createJob({
       kind: 'video-first-last',
@@ -563,6 +580,7 @@ export function createApiV2Router(): express.Router {
           camera: 'slow-push-in',
           audioCue: nativeAudio ? prompt : undefined,
           outputPrefix: 'fl_c1',
+          allowStaticFallback,
         });
         const c2 = await generateVideoSegmentFromKeyframe({
           prompt: midImage.sanitizedPrompt,
@@ -574,6 +592,7 @@ export function createApiV2Router(): express.Router {
           camera: 'handheld-tracking',
           audioCue: nativeAudio ? prompt : undefined,
           outputPrefix: 'fl_c2',
+          allowStaticFallback,
         });
         const c3 = await generateVideoSegmentFromKeyframe({
           prompt,
@@ -585,6 +604,7 @@ export function createApiV2Router(): express.Router {
           camera: 'pull-out',
           audioCue: nativeAudio ? prompt : undefined,
           outputPrefix: 'fl_c3',
+          allowStaticFallback,
         });
 
         report(85, 'Bridging clips with smooth dissolve transitions...');
@@ -644,6 +664,7 @@ export function createApiV2Router(): express.Router {
     const camera = (body.camera as CameraMovement) || 'slow-push-in';
     const nativeAudio = parseBool(body.nativeAudio ?? body.audio, true);
     const model = String(body.model || 'cinegen-v6');
+    const allowStaticFallback = parseAllowStaticFallback(body);
 
     const job = jobManager.createJob({
       kind: 'video-fusion',
@@ -700,7 +721,7 @@ export function createApiV2Router(): express.Router {
 
         const shotPaths: string[] = [];
         let thumbUrl = '';
-        let renderBackend = 'nvidia-keyframe+ffmpeg-synthesis';
+        let renderBackend = 'storyboard-preview';
 
         for (let i = 0; i < plan.shots.length; i++) {
           const shot = plan.shots[i];
@@ -713,6 +734,7 @@ export function createApiV2Router(): express.Router {
             camera: shot.camera || camera,
             audioCue: nativeAudio ? shot.audioCue : undefined,
             outputPrefix: `fusion_s${i}`,
+            allowStaticFallback,
           });
           shotPaths.push(clip.filePath);
           if (!thumbUrl) thumbUrl = clip.thumbnailUrl;
@@ -780,6 +802,7 @@ export function createApiV2Router(): express.Router {
     const aspectRatio = String(body.aspectRatio || '16:9');
     const resolution = String(body.resolution || '1080p');
     const nativeAudio = parseBool(body.nativeAudio ?? body.audio, true);
+    const allowStaticFallback = parseAllowStaticFallback(body);
 
     const job = jobManager.createJob({
       kind: 'video-transition',
@@ -795,7 +818,7 @@ export function createApiV2Router(): express.Router {
         const clipPaths: string[] = [];
         const transitions: TransitionType[] = [];
         let thumbUrl = '';
-        let renderBackend = 'nvidia-keyframe+ffmpeg-synthesis';
+        let renderBackend = 'storyboard-preview';
 
         for (let i = 0; i < segments.length; i++) {
           const seg = segments[i];
@@ -825,6 +848,7 @@ export function createApiV2Router(): express.Router {
             camera: seg.camera || 'slow-push-in',
             audioCue: nativeAudio ? seg.prompt || 'cinematic transition pad' : undefined,
             outputPrefix: `trans_s${i}`,
+            allowStaticFallback,
           });
           clipPaths.push(clip.filePath);
           if (!thumbUrl) thumbUrl = clip.thumbnailUrl;
@@ -883,6 +907,7 @@ export function createApiV2Router(): express.Router {
     const camera = (body.camera as CameraMovement) || 'slow-push-in';
     const aspectRatio = String(body.aspectRatio || '16:9');
     const resolution = String(body.resolution || '1080p');
+    const allowStaticFallback = parseAllowStaticFallback(body);
 
     const job = jobManager.createJob({
       kind: 'video-extend',
@@ -915,6 +940,7 @@ export function createApiV2Router(): express.Router {
           camera,
           audioCue: info.hasAudio ? prompt : undefined,
           outputPrefix: 'extend_seg',
+          allowStaticFallback,
         });
 
         report(86, 'Concatenating original clip and continuation seamlessly...');
@@ -1000,7 +1026,7 @@ export function createApiV2Router(): express.Router {
         return {
           outputUrl: expanded.url,
           thumbnailUrl: backdrop.url,
-          renderBackend: 'nvidia-keyframe+ffmpeg-synthesis',
+          renderBackend: 'ffmpeg-outpaint',
           assets: [
             {
               url: expanded.url,
@@ -1081,7 +1107,7 @@ export function createApiV2Router(): express.Router {
           return {
             outputUrl: composited.url,
             thumbnailUrl: replacement.url,
-            renderBackend: 'nvidia-keyframe+ffmpeg-synthesis',
+            renderBackend: 'ffmpeg-masked-inpaint',
             assets: [
               {
                 url: composited.url,
@@ -1107,6 +1133,7 @@ export function createApiV2Router(): express.Router {
           resolution: info.height >= 1080 ? '1080p' : '720p',
           camera: 'slow-push-in',
           outputPrefix: 'video_modified',
+          allowStaticFallback: parseAllowStaticFallback(body),
         });
 
         return {
@@ -1195,7 +1222,7 @@ export function createApiV2Router(): express.Router {
           return {
             outputUrl: composited.url,
             thumbnailUrl: swappedImg.url,
-            renderBackend: 'nvidia-keyframe+ffmpeg-synthesis',
+            renderBackend: 'ffmpeg-subject-swap',
             assets: [
               {
                 url: composited.url,
@@ -1219,6 +1246,7 @@ export function createApiV2Router(): express.Router {
           resolution: info.height >= 1080 ? '1080p' : '720p',
           camera: 'handheld-tracking',
           outputPrefix: 'subject_swap',
+          allowStaticFallback: parseAllowStaticFallback(body),
         });
 
         return {
@@ -1292,7 +1320,8 @@ export function createApiV2Router(): express.Router {
         const beats = 2;
         const clips: string[] = [];
         let thumbUrl = filePathToOutputUrl(charPath);
-        let renderBackend = 'nvidia-keyframe+ffmpeg-synthesis';
+        let renderBackend = 'storyboard-preview';
+        const allowStaticFallback = parseAllowStaticFallback(body);
 
         for (let i = 0; i < beats; i++) {
           report(52 + i * 18, `Animating character motion phase ${i + 1}/${beats}...`);
@@ -1310,6 +1339,7 @@ export function createApiV2Router(): express.Router {
             motionStrength: 0.95,
             audioCue: info.hasAudio ? undefined : 'dance rhythm beat footsteps',
             outputPrefix: `mimic_p${i}`,
+            allowStaticFallback,
           });
           clips.push(clip.filePath);
           renderBackend = clip.renderBackend;
@@ -1378,7 +1408,7 @@ export function createApiV2Router(): express.Router {
         return {
           outputUrl: restyled.url,
           thumbnailUrl: previewFrames[0] ? filePathToOutputUrl(previewFrames[0]) : undefined,
-          renderBackend: 'nvidia-keyframe+ffmpeg-synthesis',
+          renderBackend: 'ffmpeg-video-restyle',
           assets: [
             {
               url: restyled.url,
@@ -1518,6 +1548,7 @@ export function createApiV2Router(): express.Router {
           restyle: template.restyle,
           audioCue: template.audioCue,
           outputPrefix: `tpl_${template.id}`,
+          allowStaticFallback: parseAllowStaticFallback(body),
         });
 
         return {
@@ -1572,6 +1603,7 @@ export function createApiV2Router(): express.Router {
         resolution: String(body.resolution || '720p'),
         ambientAudio: parseBool(body.ambientAudio, true),
         stepDurationSec: Number(body.stepDurationSec) || 3,
+        allowStaticFallback: parseAllowStaticFallback(body),
       });
       res.json(session);
     } catch (err: unknown) {
@@ -1587,6 +1619,7 @@ export function createApiV2Router(): express.Router {
         action: (body.action as WorldActionKey) || 'forward',
         mutationPrompt: body.mutationPrompt ? String(body.mutationPrompt) : undefined,
         stepDurationSec: Number(body.stepDurationSec) || 3,
+        allowStaticFallback: parseAllowStaticFallback(body),
       });
       res.json(result);
     } catch (err: unknown) {
@@ -1850,6 +1883,7 @@ export function createApiV2Router(): express.Router {
           resolution,
           burnCaptions,
           maxDurationSec,
+          allowStaticFallback: parseAllowStaticFallback(body),
           onProgress: (p, s) => report(p, s),
         });
 
@@ -2159,6 +2193,7 @@ export function createApiV2Router(): express.Router {
           edges,
           targetNodeId,
           projectMemory,
+          allowStaticFallback: parseAllowStaticFallback(body),
           onProgress: (p, s) => report(p, s),
         });
 
@@ -2238,6 +2273,7 @@ export function createApiV2Router(): express.Router {
           language: body.language ? String(body.language) : 'en-US',
           speakerId: body.speakerId ? String(body.speakerId) : 'elena-commercial',
           brandTone: body.brandTone ? String(body.brandTone) : undefined,
+          allowStaticFallback: parseAllowStaticFallback(body),
           onProgress: (p, s) => report(p, s),
         });
 
@@ -2320,6 +2356,7 @@ export function createApiV2Router(): express.Router {
           instructions: body.instructions ? String(body.instructions) : undefined,
           aspectRatio: body.aspectRatio ? String(body.aspectRatio) : undefined,
           resolution: body.resolution ? String(body.resolution) : '720p',
+          allowStaticFallback: parseAllowStaticFallback(body),
           onProgress: (p, s) => report(p, s),
         });
 

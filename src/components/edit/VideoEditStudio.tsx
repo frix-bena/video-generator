@@ -18,6 +18,7 @@ import {
   useStudioStore,
 } from '../../state/studioStore.ts';
 import { MediaCard } from '../layout/MediaCard.tsx';
+import { VideoEngineBanner, normalizeVideoEngineBadge } from '../layout/VideoEngineBanner.tsx';
 
 type EditTab = 'inpaint' | 'swap' | 'mimic' | 'restyle' | 'upscale';
 
@@ -152,7 +153,7 @@ export const VideoEditStudio: React.FC = () => {
         const maskDataUrl = exportBinaryMaskDataUrl();
         job = await submitStudioJob(
           '/api/v2/video/modify',
-          { video: videoUrl, prompt, maskDataUrl },
+          { video: videoUrl, prompt, maskDataUrl, allowStaticFallback: store.storyboardPreviewMode },
           setLiveJob
         );
       } else if (tab === 'swap') {
@@ -160,14 +161,14 @@ export const VideoEditStudio: React.FC = () => {
         const maskDataUrl = exportBinaryMaskDataUrl();
         job = await submitStudioJob(
           '/api/v2/video/swap',
-          { video: videoUrl, subjectImage, prompt, maskDataUrl },
+          { video: videoUrl, subjectImage, prompt, maskDataUrl, allowStaticFallback: store.storyboardPreviewMode },
           setLiveJob
         );
       } else if (tab === 'mimic') {
         if (!motionVideo || !characterImage) throw new Error('Upload both Reference Motion Video and Target Character Image.');
         job = await submitStudioJob(
           '/api/v2/video/mimic',
-          { motionVideo, characterImage, prompt },
+          { motionVideo, characterImage, prompt, allowStaticFallback: store.storyboardPreviewMode },
           setLiveJob
         );
       } else if (tab === 'restyle') {
@@ -497,13 +498,17 @@ export const VideoEditStudio: React.FC = () => {
         </div>
 
         <div className="cg-col">
+          {(tab === 'mimic' || tab === 'inpaint' || tab === 'swap') && (
+            <VideoEngineBanner lastJob={liveJob} errorText={error} />
+          )}
           {liveJob?.outputUrl ? (
             <MediaCard
               url={liveJob.outputUrl}
               type="video"
               title={liveJob.title}
-              subtitle={liveJob.renderBackend || liveJob.kind}
+              subtitle={normalizeVideoEngineBadge(liveJob.renderBackend) || liveJob.kind}
               badge={tab.toUpperCase()}
+              engineBadge={liveJob.renderBackend}
               thumbnailUrl={liveJob.thumbnailUrl}
             />
           ) : (

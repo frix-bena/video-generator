@@ -14,11 +14,17 @@ import {
   type StudioJob,
   clearTransfer,
   formatProjectMemoryString,
+  setStoryboardPreviewMode,
   submitStudioJob,
   uploadLocalFile,
   useStudioStore,
 } from '../../state/studioStore.ts';
 import { MediaCard } from '../layout/MediaCard.tsx';
+import {
+  VideoEngineBadgePill,
+  VideoEngineBanner,
+  normalizeVideoEngineBadge,
+} from '../layout/VideoEngineBanner.tsx';
 
 type VideoMode = 'text' | 'image' | 'first-last' | 'fusion' | 'transition' | 'extend-expand';
 
@@ -175,6 +181,7 @@ export const VideoStudio: React.FC = () => {
             vfx: vfx !== 'none' ? vfx : undefined,
             storyboardImage: storyboardUrl || undefined,
             projectMemory,
+            allowStaticFallback: store.storyboardPreviewMode,
           },
           setLiveJob
         );
@@ -193,6 +200,7 @@ export const VideoStudio: React.FC = () => {
             motionStrength,
             nativeAudio,
             vfx: vfx !== 'none' ? vfx : undefined,
+            allowStaticFallback: store.storyboardPreviewMode,
           },
           setLiveJob
         );
@@ -209,6 +217,7 @@ export const VideoStudio: React.FC = () => {
             resolution,
             durationSec,
             nativeAudio,
+            allowStaticFallback: store.storyboardPreviewMode,
           },
           setLiveJob
         );
@@ -225,6 +234,7 @@ export const VideoStudio: React.FC = () => {
             camera,
             multiShot,
             nativeAudio,
+            allowStaticFallback: store.storyboardPreviewMode,
           },
           setLiveJob
         );
@@ -237,6 +247,7 @@ export const VideoStudio: React.FC = () => {
             aspectRatio,
             resolution,
             nativeAudio,
+            allowStaticFallback: store.storyboardPreviewMode,
           },
           setLiveJob
         );
@@ -253,6 +264,7 @@ export const VideoStudio: React.FC = () => {
             durationSec,
             camera,
             model,
+            allowStaticFallback: store.storyboardPreviewMode,
           },
           setLiveJob
         );
@@ -800,6 +812,18 @@ export const VideoStudio: React.FC = () => {
                 <Layers size={14} color="#D98A3C" /> Native Multi-Shot Cuts
               </label>
             )}
+            <label
+              className="cg-row"
+              style={{ cursor: 'pointer', fontSize: 12.5 }}
+              title="Off by default. Only enable if you explicitly want static keyframe + FFmpeg camera pan previews when no real video diffusion backend is active."
+            >
+              <input
+                type="checkbox"
+                checked={store.storyboardPreviewMode}
+                onChange={(e) => setStoryboardPreviewMode(e.target.checked)}
+              />
+              <Film size={14} color="#D98A3C" /> Storyboard / Ken Burns Preview Mode
+            </label>
           </div>
 
           {error && <div className="cg-error-box">{error}</div>}
@@ -832,13 +856,13 @@ export const VideoStudio: React.FC = () => {
 
         {/* Preview & Outputs Column */}
         <div className="cg-col">
+          <VideoEngineBanner lastJob={liveJob} errorText={error} />
+
           {liveJob && liveJob.status === 'completed' && liveJob.assets.length > 0 ? (
             <div className="cg-col">
               <div className="cg-between">
                 <span className="cg-h2">Latest Render Output</span>
-                <span className="cg-badge cg-badge-emerald">
-                  {liveJob.renderBackend || liveJob.model}
-                </span>
+                <VideoEngineBadgePill engine={liveJob.renderBackend || liveJob.model} />
               </div>
               {liveJob.assets.map((asset, idx) => (
                 <MediaCard
@@ -848,8 +872,9 @@ export const VideoStudio: React.FC = () => {
                   title={asset.label || liveJob.title}
                   subtitle={`${asset.aspectRatio || aspectRatio} • ${asset.resolution || resolution} • ${
                     asset.duration ? `${asset.duration.toFixed(1)}s` : `${durationSec}s`
-                  } • ${liveJob.renderBackend || 'NVIDIA NIM'}`}
+                  } • ${normalizeVideoEngineBadge(liveJob.renderBackend) || 'video-diffusion'}`}
                   badge={liveJob.model}
+                  engineBadge={liveJob.renderBackend}
                   thumbnailUrl={liveJob.thumbnailUrl}
                 />
               ))}
@@ -859,7 +884,7 @@ export const VideoStudio: React.FC = () => {
               <Clapperboard size={34} color="#D98A3C" />
               <div className="cg-h2">Ready to Roll</div>
               <div className="cg-muted" style={{ maxWidth: 420 }}>
-                Configure any Cinegen V6 / C1 / Fast preset, Reference Fusion slots, or Multi-Transition storyboard and click Render. Real NVIDIA NIM keyframes and high-bitrate H.264 MP4s stream directly here.
+                Configure any Cinegen V6 / C1 / Fast preset, Reference Fusion slots, or Multi-Transition storyboard and click Render. Real video diffusion MP4s (ComfyUI Wan 2.1/LTX, Fal.ai, Replicate, or NVIDIA Hosted) stream directly here.
               </div>
             </div>
           )}
@@ -874,7 +899,8 @@ export const VideoStudio: React.FC = () => {
                     url={job.outputUrl!}
                     type="video"
                     title={job.title}
-                    subtitle={job.renderBackend || job.model}
+                    subtitle={normalizeVideoEngineBadge(job.renderBackend) || job.model}
+                    engineBadge={job.renderBackend}
                     thumbnailUrl={job.thumbnailUrl}
                     compact
                   />

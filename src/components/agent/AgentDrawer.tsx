@@ -127,6 +127,7 @@ export const AgentDrawer: React.FC = () => {
         camera: action.camera,
         nativeAudio: action.nativeAudio,
         projectMemory: formatProjectMemoryString(store.projectMemory),
+        allowStaticFallback: store.storyboardPreviewMode,
       });
       setMessages((prev) => [
         ...prev,

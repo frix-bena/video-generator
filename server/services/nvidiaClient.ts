@@ -1,15 +1,25 @@
+import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
+import path from 'node:path';
 import {
   getEnv,
+  probeComfyUIReachable,
+  recordNvidiaHostedVideoStatus,
+  resolveFalEngineBadge,
   resolveNvidiaImageDimensions,
+  resolveReplicateEngineBadge,
 } from '../config/env.ts';
 import {
   type CameraMovement,
   type SubtitleSegment,
   type VideoRestyleKey,
+  applyVideoRestyle,
   extractVideoFrames,
+  filePathToOutputUrl,
   fileToBase64DataUri,
+  generateProceduralSfx,
   makeOutputPath,
+  muxAudioOntoVideo,
   probeMedia,
   runFfmpeg,
   saveBase64ToOutput,
@@ -56,6 +66,30 @@ export interface GeneratedImageResult {
   sanitizedPrompt: string;
 }
 
+export type VideoEngineBadge =
+  | 'comfyui-local'
+  | 'wan-2.1-t2v'
+  | 'wan-2.1-i2v'
+  | 'kling-v1.6'
+  | 'minimax/video-01'
+  | 'nvidia-hosted-video'
+  | 'storyboard-preview';
+
+export class VideoDiffusionUnavailableError extends Error {
+  public readonly code = 'NO_VIDEO_DIFFUSION_BACKEND';
+  public readonly attempts: string[];
+  public readonly keyframeUrl?: string;
+
+  constructor(attempts: string[], keyframeUrl?: string) {
+    super(
+      'Real video motion requires an active video diffusion backend (add FAL_KEY, REPLICATE_API_TOKEN, or local COMFYUI_URL in .env, or enable Storyboard Preview Mode).'
+    );
+    this.name = 'VideoDiffusionUnavailableError';
+    this.attempts = attempts;
+    this.keyframeUrl = keyframeUrl;
+  }
+}
+
 export interface GeneratedVideoClipResult {
   filePath: string;
   url: string;
@@ -64,9 +98,10 @@ export interface GeneratedVideoClipResult {
   width: number;
   height: number;
   duration: number;
-  renderBackend: 'nvidia-hosted-video' | 'nvidia-keyframe+ffmpeg-synthesis';
+  renderBackend: VideoEngineBadge;
   keyframeModel: string;
   videoModelAttempted: string;
+  providerAttempts?: string[];
   fallbackReason?: string;
 }
 
@@ -723,8 +758,1034 @@ export async function generateNvidiaImage(options: {
   throw new Error(`All NVIDIA NIM image models failed. Upstream details: ${errors.join(' | ')}`);
 }
 
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function mapDiffusionAspectRatio(
+  aspectRatio: string,
+  allowed: string[] = ['16:9', '9:16', '1:1']
+): string {
+  if (allowed.includes(aspectRatio)) return aspectRatio;
+  if (['3:4', '2:3'].includes(aspectRatio) && allowed.includes('9:16')) return '9:16';
+  if (['4:3', '3:2', '21:9'].includes(aspectRatio) && allowed.includes('16:9')) return '16:9';
+  return allowed[0] || '16:9';
+}
+
+function resolveComfyVideoDims(aspectRatio: string): { width: number; height: number } {
+  switch (aspectRatio) {
+    case '9:16':
+    case '2:3':
+    case '3:4':
+      return { width: 480, height: 832 };
+    case '1:1':
+      return { width: 640, height: 640 };
+    case '21:9':
+      return { width: 896, height: 384 };
+    default:
+      return { width: 832, height: 480 };
+  }
+}
+
+async function downloadRemoteVideoToOutputs(
+  remoteUrl: string,
+  prefix: string,
+  headers?: Record<string, string>
+): Promise<{ filePath: string; url: string }> {
+  const resp = await fetch(remoteUrl, {
+    headers,
+    signal: AbortSignal.timeout(120_000),
+  });
+  if (!resp.ok) {
+    throw new Error(`Failed to download rendered video (${resp.status}) from ${remoteUrl}`);
+  }
+  const ct = (resp.headers.get('content-type') || '').toLowerCase();
+  const ext = ct.includes('webm') || remoteUrl.toLowerCase().includes('.webm') ? 'webm' : 'mp4';
+  const out = makeOutputPath(prefix, ext);
+  const buf = Buffer.from(await resp.arrayBuffer());
+  if (buf.length < 1024) {
+    throw new Error(`Downloaded video payload was unexpectedly small (${buf.length} bytes)`);
+  }
+  await fsp.writeFile(out.filePath, buf);
+  return { filePath: out.filePath, url: out.url };
+}
+
+async function finalizeDiffusionVideo(params: {
+  rawVideoPath: string;
+  renderBackend: VideoEngineBadge;
+  videoModelAttempted: string;
+  keyframeModel: string;
+  existingThumbPath?: string;
+  existingThumbUrl?: string;
+  restyle?: VideoRestyleKey;
+  audioCue?: string;
+  audioPath?: string;
+  outputPrefix: string;
+  providerAttempts: string[];
+}): Promise<GeneratedVideoClipResult> {
+  let currentPath = params.rawVideoPath;
+
+  // Ensure standard H.264 MP4 container if provider returned WebM
+  if (path.extname(currentPath).toLowerCase() !== '.mp4') {
+    const mp4Out = makeOutputPath(`${params.outputPrefix}_mp4`, 'mp4');
+    await runFfmpeg([
+      '-i',
+      currentPath,
+      '-c:v',
+      'libx264',
+      '-preset',
+      'medium',
+      '-crf',
+      '18',
+      '-pix_fmt',
+      'yuv420p',
+      '-movflags',
+      '+faststart',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '192k',
+      mp4Out.filePath,
+    ]);
+    await fsp.unlink(currentPath).catch(() => {});
+    currentPath = mp4Out.filePath;
+  }
+
+  if (params.restyle) {
+    const restyled = await applyVideoRestyle(
+      currentPath,
+      params.restyle,
+      `${params.outputPrefix}_restyle`
+    );
+    currentPath = restyled.filePath;
+  }
+
+  let info = await probeMedia(currentPath);
+
+  if ((params.audioPath || params.audioCue) && !info.hasAudio) {
+    try {
+      let audioFile = params.audioPath;
+      if (!audioFile && params.audioCue) {
+        const sfx = await generateProceduralSfx(params.audioCue, Math.max(1, info.duration));
+        audioFile = sfx.filePath;
+      }
+      if (audioFile) {
+        const muxed = await muxAudioOntoVideo({
+          videoPath: currentPath,
+          audioPath: audioFile,
+          mixOriginal: false,
+          outputPrefix: `${params.outputPrefix}_av`,
+        });
+        currentPath = muxed.filePath;
+        info = await probeMedia(currentPath);
+      }
+    } catch {
+      // Non-fatal: keep silent real diffusion video if optional SFX mux fails
+    }
+  }
+
+  let thumbPath = params.existingThumbPath || '';
+  let thumbUrl = params.existingThumbUrl || '';
+  if (!thumbPath || !thumbUrl) {
+    try {
+      const frames = await extractVideoFrames(currentPath, 1);
+      if (frames[0]) {
+        thumbPath = frames[0];
+        thumbUrl = filePathToOutputUrl(frames[0]);
+      }
+    } catch {
+      // Optional thumbnail extraction
+    }
+  }
+
+  return {
+    filePath: currentPath,
+    url: filePathToOutputUrl(currentPath),
+    thumbnailUrl: thumbUrl,
+    thumbnailPath: thumbPath,
+    width: info.width,
+    height: info.height,
+    duration: info.duration,
+    renderBackend: params.renderBackend,
+    keyframeModel: params.keyframeModel,
+    videoModelAttempted: params.videoModelAttempted,
+    providerAttempts: params.providerAttempts,
+  };
+}
+
+function firstMatchingModel(list: unknown, patterns: RegExp[], fallback: string): string {
+  if (!Array.isArray(list)) return fallback;
+  const strings = list.filter((x): x is string => typeof x === 'string');
+  for (const pat of patterns) {
+    const found = strings.find((s) => pat.test(s));
+    if (found) return found;
+  }
+  return strings[0] || fallback;
+}
+
 /**
- * 5. Hosted Video (Wan 2.2 / Cosmos World) + Resilient Local FFmpeg Synthesis Fallback
+ * Priority 1: Local ComfyUI (Wan 2.1 / LTX-Video text-to-video & image-to-video)
+ */
+async function tryComfyUIVideo(options: {
+  prompt: string;
+  keyframePath?: string;
+  keyframeUrl?: string;
+  keyframeModel?: string;
+  durationSec: number;
+  aspectRatio: string;
+  seed?: number;
+  restyle?: VideoRestyleKey;
+  audioCue?: string;
+  audioPath?: string;
+  outputPrefix: string;
+  attempts: string[];
+}): Promise<GeneratedVideoClipResult | null> {
+  const env = getEnv();
+  if (!env.comfyuiUrl) {
+    options.attempts.push('comfyui-local: unconfigured (COMFYUI_URL not set)');
+    return null;
+  }
+
+  const reachable = await probeComfyUIReachable(env.comfyuiUrl, true);
+  if (!reachable) {
+    options.attempts.push(`comfyui-local: unreachable at ${env.comfyuiUrl}`);
+    return null;
+  }
+
+  try {
+    const baseUrl = env.comfyuiUrl;
+    const cleanPrompt = sanitizePrompt(options.prompt, 700);
+    const seed = options.seed ?? Math.floor(Math.random() * 2_000_000_000);
+    const { width, height } = resolveComfyVideoDims(options.aspectRatio);
+    // Wan 2.1 / LTX-Video require frame count of form 4n + 1 (or 8n + 1)
+    const rawFrames = Math.max(17, Math.min(97, Math.round(options.durationSec * 16)));
+    const frameCount = Math.floor((rawFrames - 1) / 4) * 4 + 1;
+
+    // Inspect available ComfyUI nodes & models to build a compatible workflow
+    let objectInfo: Record<string, Record<string, unknown>> = {};
+    try {
+      const infoResp = await fetch(`${baseUrl}/object_info`, { signal: AbortSignal.timeout(5000) });
+      if (infoResp.ok) {
+        objectInfo = (await infoResp.json()) as Record<string, Record<string, unknown>>;
+      }
+    } catch {
+      // Proceed with standard default node names
+    }
+
+    const getInputList = (nodeType: string, inputName: string): unknown => {
+      const node = objectInfo[nodeType] as
+        | { input?: { required?: Record<string, unknown[]> } }
+        | undefined;
+      return node?.input?.required?.[inputName]?.[0];
+    };
+
+    const unetList = getInputList('UNETLoader', 'unet_name');
+    const ckptList = getInputList('CheckpointLoaderSimple', 'ckpt_name');
+    const clipList = getInputList('CLIPLoader', 'clip_name');
+    const vaeList = getInputList('VAELoader', 'vae_name');
+    const hasVhs = Boolean(objectInfo['VHS_VideoCombine']);
+    const hasSaveVideo = Boolean(objectInfo['SaveVideo']);
+    const hasLtx =
+      env.comfyuiVideoWorkflow === 'ltx-video' ||
+      Boolean(objectInfo['EmptyLTXVLatentVideo'] && !objectInfo['EmptyHunyuanLatentVideo']);
+
+    // Upload source keyframe image for Image-to-Video workflows if present
+    let uploadedImageName: string | undefined;
+    if (options.keyframePath) {
+      const imgBuf = await fsp.readFile(options.keyframePath);
+      const ext = path.extname(options.keyframePath).toLowerCase() || '.png';
+      const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : 'image/png';
+      const form = new FormData();
+      form.append('image', new Blob([imgBuf], { type: mime }), `cinegen_i2v_${Date.now()}${ext}`);
+      form.append('overwrite', 'true');
+      const upResp = await fetch(`${baseUrl}/upload/image`, {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (upResp.ok) {
+        const upJson = (await upResp.json()) as { name?: string };
+        uploadedImageName = upJson.name;
+      }
+    }
+
+    const workflow: Record<string, { class_type: string; inputs: Record<string, unknown> }> = {};
+    const negativePrompt =
+      'blurry, low quality, distorted, watermark, text overlay, static frame, jitter, artifacts';
+
+    let decodedImagesRef: [string, number];
+    const fps = hasLtx ? 24 : 16;
+
+    if (hasLtx) {
+      const ckptName = firstMatchingModel(
+        ckptList,
+        [/ltx.*video/i, /ltxv/i],
+        'ltx-video-2b-v0.9.5.safetensors'
+      );
+      const clipName = firstMatchingModel(
+        clipList,
+        [/t5xxl/i, /umt5/i],
+        't5xxl_fp16.safetensors'
+      );
+
+      workflow['1'] = { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: ckptName } };
+      workflow['2'] = { class_type: 'CLIPLoader', inputs: { clip_name: clipName, type: 'ltxv' } };
+      workflow['3'] = {
+        class_type: 'CLIPTextEncode',
+        inputs: { text: cleanPrompt, clip: ['2', 0] },
+      };
+      workflow['4'] = {
+        class_type: 'CLIPTextEncode',
+        inputs: { text: negativePrompt, clip: ['2', 0] },
+      };
+
+      if (uploadedImageName && objectInfo['LTXVImgToVideo']) {
+        workflow['10'] = { class_type: 'LoadImage', inputs: { image: uploadedImageName } };
+        workflow['5'] = {
+          class_type: 'LTXVImgToVideo',
+          inputs: {
+            positive: ['3', 0],
+            negative: ['4', 0],
+            vae: ['1', 2],
+            image: ['10', 0],
+            width,
+            height,
+            length: frameCount,
+            batch_size: 1,
+          },
+        };
+        workflow['6'] = {
+          class_type: 'LTXVConditioning',
+          inputs: { positive: ['5', 0], negative: ['5', 1], frame_rate: fps },
+        };
+        workflow['7'] = {
+          class_type: 'KSampler',
+          inputs: {
+            model: ['1', 0],
+            positive: ['6', 0],
+            negative: ['6', 1],
+            latent_image: ['5', 2],
+            seed,
+            steps: 24,
+            cfg: 3.5,
+            sampler_name: 'euler',
+            scheduler: 'normal',
+            denoise: 1.0,
+          },
+        };
+      } else {
+        workflow['5'] = {
+          class_type: 'EmptyLTXVLatentVideo',
+          inputs: { width, height, length: frameCount, batch_size: 1 },
+        };
+        workflow['6'] = {
+          class_type: 'LTXVConditioning',
+          inputs: { positive: ['3', 0], negative: ['4', 0], frame_rate: fps },
+        };
+        workflow['7'] = {
+          class_type: 'KSampler',
+          inputs: {
+            model: ['1', 0],
+            positive: ['6', 0],
+            negative: ['6', 1],
+            latent_image: ['5', 0],
+            seed,
+            steps: 24,
+            cfg: 3.5,
+            sampler_name: 'euler',
+            scheduler: 'normal',
+            denoise: 1.0,
+          },
+        };
+      }
+
+      workflow['8'] = {
+        class_type: 'VAEDecode',
+        inputs: { samples: ['7', 0], vae: ['1', 2] },
+      };
+      decodedImagesRef = ['8', 0];
+    } else {
+      // Wan 2.1 native ComfyUI workflow (T2V or I2V)
+      const isI2vWorkflow = Boolean(uploadedImageName && objectInfo['WanImageToVideo']);
+      const unetName = firstMatchingModel(
+        unetList,
+        isI2vWorkflow ? [/wan2\.1.*i2v/i, /wan.*i2v/i, /wan/i] : [/wan2\.1.*t2v/i, /wan.*t2v/i, /wan/i],
+        isI2vWorkflow
+          ? 'wan2.1_i2v_480p_14B_fp8_e4m3fn.safetensors'
+          : 'wan2.1_t2v_1.3B_bf16.safetensors'
+      );
+      const clipName = firstMatchingModel(
+        clipList,
+        [/umt5_xxl/i, /umt5/i, /t5xxl/i],
+        'umt5_xxl_fp8_e4m3fn_scaled.safetensors'
+      );
+      const vaeName = firstMatchingModel(vaeList, [/wan_2\.1_vae/i, /wan.*vae/i], 'wan_2.1_vae.safetensors');
+
+      workflow['1'] = {
+        class_type: 'UNETLoader',
+        inputs: { unet_name: unetName, weight_dtype: 'default' },
+      };
+      workflow['2'] = {
+        class_type: 'CLIPLoader',
+        inputs: { clip_name: clipName, type: 'wan' },
+      };
+      workflow['3'] = {
+        class_type: 'VAELoader',
+        inputs: { vae_name: vaeName },
+      };
+      workflow['4'] = {
+        class_type: 'CLIPTextEncode',
+        inputs: { text: cleanPrompt, clip: ['2', 0] },
+      };
+      workflow['5'] = {
+        class_type: 'CLIPTextEncode',
+        inputs: { text: negativePrompt, clip: ['2', 0] },
+      };
+
+      if (isI2vWorkflow && uploadedImageName) {
+        workflow['10'] = { class_type: 'LoadImage', inputs: { image: uploadedImageName } };
+        workflow['6'] = {
+          class_type: 'WanImageToVideo',
+          inputs: {
+            positive: ['4', 0],
+            negative: ['5', 0],
+            vae: ['3', 0],
+            start_image: ['10', 0],
+            width,
+            height,
+            length: frameCount,
+            batch_size: 1,
+          },
+        };
+        workflow['7'] = {
+          class_type: 'KSampler',
+          inputs: {
+            model: ['1', 0],
+            positive: ['6', 0],
+            negative: ['6', 1],
+            latent_image: ['6', 2],
+            seed,
+            steps: 24,
+            cfg: 6.0,
+            sampler_name: 'uni_pc',
+            scheduler: 'simple',
+            denoise: 1.0,
+          },
+        };
+      } else {
+        workflow['6'] = {
+          class_type: 'EmptyHunyuanLatentVideo',
+          inputs: { width, height, length: frameCount, batch_size: 1 },
+        };
+        workflow['7'] = {
+          class_type: 'KSampler',
+          inputs: {
+            model: ['1', 0],
+            positive: ['4', 0],
+            negative: ['5', 0],
+            latent_image: ['6', 0],
+            seed,
+            steps: 24,
+            cfg: 6.0,
+            sampler_name: 'uni_pc',
+            scheduler: 'simple',
+            denoise: 1.0,
+          },
+        };
+      }
+
+      workflow['8'] = {
+        class_type: 'VAEDecode',
+        inputs: { samples: ['7', 0], vae: ['3', 0] },
+      };
+      decodedImagesRef = ['8', 0];
+    }
+
+    if (hasVhs) {
+      workflow['9'] = {
+        class_type: 'VHS_VideoCombine',
+        inputs: {
+          images: decodedImagesRef,
+          frame_rate: fps,
+          loop_count: 0,
+          filename_prefix: options.outputPrefix || 'cinegen_comfy',
+          format: 'video/h264-mp4',
+          pix_fmt: 'yuv420p',
+          crf: 18,
+          save_metadata: false,
+          pingpong: false,
+          save_output: true,
+        },
+      };
+    } else if (hasSaveVideo && objectInfo['CreateVideo']) {
+      workflow['90'] = {
+        class_type: 'CreateVideo',
+        inputs: { images: decodedImagesRef, fps },
+      };
+      workflow['9'] = {
+        class_type: 'SaveVideo',
+        inputs: {
+          video: ['90', 0],
+          filename_prefix: options.outputPrefix || 'cinegen_comfy',
+          format: 'mp4',
+          codec: 'h264',
+        },
+      };
+    } else {
+      workflow['9'] = {
+        class_type: 'SaveWEBM',
+        inputs: {
+          images: decodedImagesRef,
+          filename_prefix: options.outputPrefix || 'cinegen_comfy',
+          codec: 'vp9',
+          fps,
+          crf: 24,
+        },
+      };
+    }
+
+    const clientId = `cinegen_${crypto.randomBytes(4).toString('hex')}`;
+    const submitResp = await fetch(`${baseUrl}/prompt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: workflow, client_id: clientId }),
+      signal: AbortSignal.timeout(20_000),
+    });
+
+    const submitText = await submitResp.text();
+    if (!submitResp.ok) {
+      throw new Error(`ComfyUI /prompt HTTP ${submitResp.status}: ${extractErrorDetail(submitText)}`);
+    }
+
+    const submitJson = JSON.parse(submitText) as { prompt_id?: string; error?: unknown };
+    const promptId = submitJson.prompt_id;
+    if (!promptId) {
+      throw new Error(`ComfyUI did not return a prompt_id: ${submitText.slice(0, 240)}`);
+    }
+
+    // Poll /history/{prompt_id} until output video is available (up to 6 minutes)
+    const deadline = Date.now() + 360_000;
+    let videoFileMeta: { filename: string; subfolder?: string; type?: string } | null = null;
+
+    while (Date.now() < deadline) {
+      await sleepMs(2000);
+      const histResp = await fetch(`${baseUrl}/history/${encodeURIComponent(promptId)}`, {
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!histResp.ok) continue;
+
+      const histJson = (await histResp.json()) as Record<
+        string,
+        {
+          status?: { status_str?: string; completed?: boolean; messages?: unknown[] };
+          outputs?: Record<
+            string,
+            {
+              gifs?: Array<{ filename: string; subfolder?: string; type?: string }>;
+              videos?: Array<{ filename: string; subfolder?: string; type?: string }>;
+              images?: Array<{ filename: string; subfolder?: string; type?: string }>;
+            }
+          >;
+        }
+      >;
+
+      const entry = histJson[promptId];
+      if (!entry) continue;
+
+      if (entry.status?.status_str === 'error') {
+        throw new Error(`ComfyUI execution failed for prompt ${promptId}`);
+      }
+
+      if (entry.outputs) {
+        for (const out of Object.values(entry.outputs)) {
+          const list = [...(out.videos || []), ...(out.gifs || []), ...(out.images || [])];
+          const vid = list.find((item) => /\.(mp4|webm|mov|mkv)$/i.test(item.filename));
+          if (vid) {
+            videoFileMeta = vid;
+            break;
+          }
+        }
+      }
+
+      if (videoFileMeta) break;
+      if (entry.status?.completed) break;
+    }
+
+    if (!videoFileMeta) {
+      throw new Error(`ComfyUI prompt ${promptId} timed out or produced no video file`);
+    }
+
+    const qs = new URLSearchParams({
+      filename: videoFileMeta.filename,
+      subfolder: videoFileMeta.subfolder || '',
+      type: videoFileMeta.type || 'output',
+    });
+    const downloaded = await downloadRemoteVideoToOutputs(
+      `${baseUrl}/view?${qs.toString()}`,
+      `${options.outputPrefix}_comfy`
+    );
+
+    options.attempts.push(`comfyui-local: succeeded (${hasLtx ? 'ltx-video' : 'wan2.1'})`);
+    return await finalizeDiffusionVideo({
+      rawVideoPath: downloaded.filePath,
+      renderBackend: 'comfyui-local',
+      videoModelAttempted: hasLtx ? 'comfyui/ltx-video' : 'comfyui/wan-2.1',
+      keyframeModel: options.keyframeModel || 'comfyui-native',
+      existingThumbPath: options.keyframePath,
+      existingThumbUrl: options.keyframeUrl,
+      restyle: options.restyle,
+      audioCue: options.audioCue,
+      audioPath: options.audioPath,
+      outputPrefix: options.outputPrefix,
+      providerAttempts: options.attempts,
+    });
+  } catch (err: unknown) {
+    options.attempts.push(
+      `comfyui-local: failed (${err instanceof Error ? err.message : String(err)})`
+    );
+    return null;
+  }
+}
+
+async function callFalVideoEndpoint(params: {
+  modelId: string;
+  payload: Record<string, unknown>;
+  falKey: string;
+}): Promise<string> {
+  const cleanModel = params.modelId.replace(/^\/+|\/+$/g, '');
+  const submitUrl = `https://queue.fal.run/${cleanModel}`;
+
+  const submitResp = await fetch(submitUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Key ${params.falKey}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(params.payload),
+    signal: AbortSignal.timeout(45_000),
+  });
+
+  const submitText = await submitResp.text();
+  if (!submitResp.ok) {
+    throw new Error(`Fal ${cleanModel} HTTP ${submitResp.status}: ${extractErrorDetail(submitText)}`);
+  }
+
+  const submitData = JSON.parse(submitText) as {
+    request_id?: string;
+    status?: string;
+    status_url?: string;
+    response_url?: string;
+    video?: { url?: string };
+    output?: { video?: { url?: string } };
+  };
+
+  // Sync response shortcut if video URL returned immediately
+  const directUrl = submitData.video?.url || submitData.output?.video?.url;
+  if (typeof directUrl === 'string' && directUrl.startsWith('http')) {
+    return directUrl;
+  }
+
+  const requestId = submitData.request_id;
+  if (!requestId) {
+    throw new Error(`Fal ${cleanModel} returned no request_id or video URL`);
+  }
+
+  const basePath = cleanModel.split('/').slice(0, 2).join('/');
+  const statusUrl =
+    submitData.status_url || `https://queue.fal.run/${basePath}/requests/${requestId}/status`;
+  const responseUrl =
+    submitData.response_url || `https://queue.fal.run/${basePath}/requests/${requestId}`;
+
+  const deadline = Date.now() + 360_000;
+  while (Date.now() < deadline) {
+    await sleepMs(2500);
+    const stResp = await fetch(statusUrl, {
+      method: 'GET',
+      headers: { Authorization: `Key ${params.falKey}`, Accept: 'application/json' },
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!stResp.ok) {
+      if (stResp.status === 401 || stResp.status === 403) {
+        throw new Error(`Fal authentication error (${stResp.status}) while polling ${cleanModel}`);
+      }
+      continue;
+    }
+    const stData = (await stResp.json()) as { status?: string; error?: string };
+    const status = String(stData.status || '').toUpperCase();
+    if (status === 'COMPLETED') {
+      break;
+    }
+    if (status === 'FAILED' || status === 'CANCELLED' || status === 'ERROR') {
+      throw new Error(`Fal ${cleanModel} job ${status}: ${stData.error || 'upstream failure'}`);
+    }
+  }
+
+  const resResp = await fetch(responseUrl, {
+    method: 'GET',
+    headers: { Authorization: `Key ${params.falKey}`, Accept: 'application/json' },
+    signal: AbortSignal.timeout(30_000),
+  });
+  const resText = await resResp.text();
+  if (!resResp.ok) {
+    throw new Error(`Fal ${cleanModel} result fetch HTTP ${resResp.status}: ${extractErrorDetail(resText)}`);
+  }
+
+  const resJson = JSON.parse(resText) as {
+    video?: { url?: string } | string;
+    output?: { video?: { url?: string } };
+    video_url?: string;
+    data?: { video?: { url?: string } };
+  };
+
+  const videoUrl =
+    (typeof resJson.video === 'string' ? resJson.video : resJson.video?.url) ||
+    resJson.output?.video?.url ||
+    resJson.data?.video?.url ||
+    resJson.video_url;
+
+  if (!videoUrl || typeof videoUrl !== 'string') {
+    throw new Error(`Fal ${cleanModel} completed without a downloadable video URL`);
+  }
+  return videoUrl;
+}
+
+/**
+ * Priority 2: Fal.ai (real T2V: fal-ai/wan-t2v, fal-ai/kling-video/v1.6/standard/text-to-video; I2V: fal-ai/wan-i2v)
+ */
+async function tryFalVideo(options: {
+  prompt: string;
+  keyframePath?: string;
+  keyframeUrl?: string;
+  keyframeModel?: string;
+  durationSec: number;
+  aspectRatio: string;
+  resolution: string;
+  seed?: number;
+  imageModel?: string;
+  restyle?: VideoRestyleKey;
+  audioCue?: string;
+  audioPath?: string;
+  outputPrefix: string;
+  attempts: string[];
+}): Promise<GeneratedVideoClipResult | null> {
+  const env = getEnv();
+  if (!env.falKey || env.falKey.length <= 6) {
+    options.attempts.push('fal.ai: unconfigured (FAL_KEY not set)');
+    return null;
+  }
+
+  const cleanPrompt = sanitizePrompt(options.prompt, 700);
+  const ratio = mapDiffusionAspectRatio(options.aspectRatio, ['16:9', '9:16', '1:1']);
+  const wanRes = ['360p', '540p'].includes(options.resolution) ? '480p' : '720p';
+
+  // If caller supplied a source keyframe, run real Image-to-Video (fal-ai/wan-i2v)
+  if (options.keyframePath) {
+    try {
+      const dataUri = await fileToBase64DataUri(options.keyframePath, 1024);
+      const modelId = env.falI2vModel || 'fal-ai/wan-i2v';
+      const videoUrl = await callFalVideoEndpoint({
+        modelId,
+        falKey: env.falKey,
+        payload: {
+          prompt: cleanPrompt,
+          image_url: dataUri,
+          aspect_ratio: ratio,
+          resolution: wanRes,
+          enable_safety_checker: false,
+          ...(options.seed !== undefined ? { seed: Math.abs(Math.floor(options.seed)) } : {}),
+        },
+      });
+      const downloaded = await downloadRemoteVideoToOutputs(videoUrl, `${options.outputPrefix}_fal`);
+      const badge = resolveFalEngineBadge(modelId, true) as VideoEngineBadge;
+      options.attempts.push(`fal.ai (${modelId}): succeeded`);
+      return await finalizeDiffusionVideo({
+        rawVideoPath: downloaded.filePath,
+        renderBackend: badge,
+        videoModelAttempted: modelId,
+        keyframeModel: options.keyframeModel || env.nvidiaImageModel,
+        existingThumbPath: options.keyframePath,
+        existingThumbUrl: options.keyframeUrl,
+        restyle: options.restyle,
+        audioCue: options.audioCue,
+        audioPath: options.audioPath,
+        outputPrefix: options.outputPrefix,
+        providerAttempts: options.attempts,
+      });
+    } catch (err: unknown) {
+      options.attempts.push(
+        `fal.ai (${env.falI2vModel}): failed (${err instanceof Error ? err.message : String(err)})`
+      );
+    }
+  }
+
+  // Real Text-to-Video cascade on Fal.ai: primary T2V -> secondary T2V
+  const t2vCandidates = Array.from(
+    new Set([
+      env.falT2vModel || 'fal-ai/wan-t2v',
+      'fal-ai/wan-t2v',
+      'fal-ai/kling-video/v1.6/standard/text-to-video',
+    ])
+  );
+
+  for (const modelId of t2vCandidates) {
+    try {
+      const isKling = modelId.toLowerCase().includes('kling');
+      const payload: Record<string, unknown> = isKling
+        ? {
+            prompt: cleanPrompt,
+            duration: options.durationSec >= 8 ? '10' : '5',
+            aspect_ratio: ratio,
+          }
+        : {
+            prompt: cleanPrompt,
+            aspect_ratio: ratio,
+            resolution: wanRes,
+            enable_safety_checker: false,
+            ...(options.seed !== undefined ? { seed: Math.abs(Math.floor(options.seed)) } : {}),
+          };
+
+      const videoUrl = await callFalVideoEndpoint({
+        modelId,
+        falKey: env.falKey,
+        payload,
+      });
+      const downloaded = await downloadRemoteVideoToOutputs(videoUrl, `${options.outputPrefix}_fal`);
+      const badge = resolveFalEngineBadge(modelId, false) as VideoEngineBadge;
+      options.attempts.push(`fal.ai (${modelId}): succeeded`);
+      return await finalizeDiffusionVideo({
+        rawVideoPath: downloaded.filePath,
+        renderBackend: badge,
+        videoModelAttempted: modelId,
+        keyframeModel: options.keyframeModel || 'fal-t2v-native',
+        existingThumbPath: options.keyframePath,
+        existingThumbUrl: options.keyframeUrl,
+        restyle: options.restyle,
+        audioCue: options.audioCue,
+        audioPath: options.audioPath,
+        outputPrefix: options.outputPrefix,
+        providerAttempts: options.attempts,
+      });
+    } catch (err: unknown) {
+      options.attempts.push(
+        `fal.ai (${modelId}): failed (${err instanceof Error ? err.message : String(err)})`
+      );
+    }
+  }
+
+  // Final Fal fallback: generate NVIDIA FLUX/Qwen keyframe and animate with fal-ai/wan-i2v
+  if (!options.keyframePath && env.nvidiaApiKey.length > 8) {
+    try {
+      const img = await generateNvidiaImage({
+        prompt: cleanPrompt,
+        aspectRatio: options.aspectRatio,
+        model: options.imageModel,
+        seed: options.seed,
+        prefix: 'kf_fali2v',
+      });
+      const dataUri = await fileToBase64DataUri(img.filePath, 1024);
+      const modelId = env.falI2vModel || 'fal-ai/wan-i2v';
+      const videoUrl = await callFalVideoEndpoint({
+        modelId,
+        falKey: env.falKey,
+        payload: {
+          prompt: cleanPrompt,
+          image_url: dataUri,
+          aspect_ratio: ratio,
+          resolution: wanRes,
+          enable_safety_checker: false,
+        },
+      });
+      const downloaded = await downloadRemoteVideoToOutputs(videoUrl, `${options.outputPrefix}_fali2v`);
+      const badge = resolveFalEngineBadge(modelId, true) as VideoEngineBadge;
+      options.attempts.push(`fal.ai (${modelId} + NVIDIA keyframe): succeeded`);
+      return await finalizeDiffusionVideo({
+        rawVideoPath: downloaded.filePath,
+        renderBackend: badge,
+        videoModelAttempted: modelId,
+        keyframeModel: img.model,
+        existingThumbPath: img.filePath,
+        existingThumbUrl: img.url,
+        restyle: options.restyle,
+        audioCue: options.audioCue,
+        audioPath: options.audioPath,
+        outputPrefix: options.outputPrefix,
+        providerAttempts: options.attempts,
+      });
+    } catch (err: unknown) {
+      options.attempts.push(
+        `fal.ai (${env.falI2vModel} keyframe fallback): failed (${err instanceof Error ? err.message : String(err)})`
+      );
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Priority 3: Replicate (wan-video/wan-2.1-t2v-480p or minimax/video-01)
+ */
+async function tryReplicateVideo(options: {
+  prompt: string;
+  keyframePath?: string;
+  keyframeUrl?: string;
+  keyframeModel?: string;
+  durationSec: number;
+  aspectRatio: string;
+  seed?: number;
+  restyle?: VideoRestyleKey;
+  audioCue?: string;
+  audioPath?: string;
+  outputPrefix: string;
+  attempts: string[];
+}): Promise<GeneratedVideoClipResult | null> {
+  const env = getEnv();
+  if (!env.replicateApiToken || env.replicateApiToken.length <= 6) {
+    options.attempts.push('replicate: unconfigured (REPLICATE_API_TOKEN not set)');
+    return null;
+  }
+
+  const cleanPrompt = sanitizePrompt(options.prompt, 700);
+  const ratio = mapDiffusionAspectRatio(options.aspectRatio, ['16:9', '9:16', '1:1']);
+
+  const modelCandidates = options.keyframePath
+    ? Array.from(new Set(['minimax/video-01', env.replicateVideoModel, 'wan-video/wan-2.1-t2v-480p']))
+    : Array.from(new Set([env.replicateVideoModel, 'wan-video/wan-2.1-t2v-480p', 'minimax/video-01']));
+
+  let keyframeDataUri: string | undefined;
+  if (options.keyframePath) {
+    keyframeDataUri = await fileToBase64DataUri(options.keyframePath, 1024).catch(() => undefined);
+  }
+
+  for (const modelId of modelCandidates) {
+    try {
+      const cleanModel = modelId.replace(/^\/+|\/+$/g, '');
+      const isMinimax = cleanModel.toLowerCase().includes('minimax');
+      const input: Record<string, unknown> = isMinimax
+        ? {
+            prompt: cleanPrompt,
+            prompt_optimizer: true,
+            ...(keyframeDataUri ? { first_frame_image: keyframeDataUri } : {}),
+          }
+        : {
+            prompt: cleanPrompt,
+            aspect_ratio: ratio,
+            frames_per_second: 16,
+            num_frames: 81,
+            sample_steps: 30,
+            ...(options.seed !== undefined ? { seed: Math.abs(Math.floor(options.seed)) } : {}),
+          };
+
+      const createResp = await fetch(
+        `https://api.replicate.com/v1/models/${cleanModel}/predictions`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${env.replicateApiToken}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({ input }),
+          signal: AbortSignal.timeout(45_000),
+        }
+      );
+
+      const createText = await createResp.text();
+      if (!createResp.ok) {
+        throw new Error(
+          `Replicate ${cleanModel} HTTP ${createResp.status}: ${extractErrorDetail(createText)}`
+        );
+      }
+
+      let pred = JSON.parse(createText) as {
+        id?: string;
+        status?: string;
+        output?: unknown;
+        error?: string;
+        urls?: { get?: string };
+      };
+
+      const pollUrl =
+        pred.urls?.get || (pred.id ? `https://api.replicate.com/v1/predictions/${pred.id}` : '');
+      const deadline = Date.now() + 360_000;
+
+      while (
+        pred.status !== 'succeeded' &&
+        pred.status !== 'failed' &&
+        pred.status !== 'canceled' &&
+        Date.now() < deadline
+      ) {
+        if (!pollUrl) break;
+        await sleepMs(2500);
+        const pollResp = await fetch(pollUrl, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${env.replicateApiToken}`,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(20_000),
+        });
+        if (!pollResp.ok) continue;
+        pred = (await pollResp.json()) as typeof pred;
+      }
+
+      if (pred.status !== 'succeeded') {
+        throw new Error(
+          `Replicate ${cleanModel} ended with status=${pred.status || 'timeout'}: ${pred.error || 'no detail'}`
+        );
+      }
+
+      let videoUrl = '';
+      if (typeof pred.output === 'string') {
+        videoUrl = pred.output;
+      } else if (Array.isArray(pred.output) && typeof pred.output[0] === 'string') {
+        videoUrl = pred.output[0];
+      } else if (pred.output && typeof pred.output === 'object') {
+        const outObj = pred.output as Record<string, unknown>;
+        if (typeof outObj.video === 'string') videoUrl = outObj.video;
+        else if (typeof outObj.url === 'string') videoUrl = outObj.url;
+      }
+
+      if (!videoUrl || !/^https?:\/\//i.test(videoUrl)) {
+        throw new Error(`Replicate ${cleanModel} succeeded without a downloadable video URL`);
+      }
+
+      const downloaded = await downloadRemoteVideoToOutputs(
+        videoUrl,
+        `${options.outputPrefix}_rep`
+      );
+      const badge = resolveReplicateEngineBadge(cleanModel) as VideoEngineBadge;
+      options.attempts.push(`replicate (${cleanModel}): succeeded`);
+      return await finalizeDiffusionVideo({
+        rawVideoPath: downloaded.filePath,
+        renderBackend: badge,
+        videoModelAttempted: cleanModel,
+        keyframeModel: options.keyframeModel || 'replicate-native',
+        existingThumbPath: options.keyframePath,
+        existingThumbUrl: options.keyframeUrl,
+        restyle: options.restyle,
+        audioCue: options.audioCue,
+        audioPath: options.audioPath,
+        outputPrefix: options.outputPrefix,
+        providerAttempts: options.attempts,
+      });
+    } catch (err: unknown) {
+      options.attempts.push(
+        `replicate (${modelId}): failed (${err instanceof Error ? err.message : String(err)})`
+      );
+    }
+  }
+
+  return null;
+}
+
+/**
+ * 5. Real Multi-Provider Video Diffusion Pipeline:
+ *    Priority 1: Local ComfyUI (COMFYUI_URL)
+ *    Priority 2: Fal.ai (FAL_KEY)
+ *    Priority 3: Replicate (REPLICATE_API_TOKEN)
+ *    Priority 4: NVIDIA Hosted Video NIM (NVIDIA_VIDEO_MODEL)
+ *    Optional Fallback: Storyboard / Ken Burns Preview Mode (ONLY if allowStaticFallback === true)
  */
 export async function generateVideoSegmentFromKeyframe(options: {
   prompt: string;
@@ -745,116 +1806,208 @@ export async function generateVideoSegmentFromKeyframe(options: {
   imageModel?: string;
   seed?: number;
   outputPrefix?: string;
+  allowStaticFallback?: boolean;
 }): Promise<GeneratedVideoClipResult> {
   const env = getEnv();
-  const apiKey = requireApiKey();
+  const outputPrefix = options.outputPrefix || 'cinegen';
+  const attempts: string[] = [];
 
   let kfPath = options.keyframePath;
   let kfUrl = options.keyframeUrl;
   let kfBase64 = options.keyframeBase64;
   let kfModel = options.keyframeModel || env.nvidiaImageModel;
 
+  // Priority 1: Local ComfyUI (Wan 2.1 / LTX-Video)
+  const comfyResult = await tryComfyUIVideo({
+    prompt: options.prompt,
+    keyframePath: kfPath,
+    keyframeUrl: kfUrl,
+    keyframeModel: kfModel,
+    durationSec: options.durationSec,
+    aspectRatio: options.aspectRatio,
+    seed: options.seed,
+    restyle: options.restyle,
+    audioCue: options.audioCue,
+    audioPath: options.audioPath,
+    outputPrefix,
+    attempts,
+  });
+  if (comfyResult) return comfyResult;
+
+  // Priority 2: Fal.ai (wan-t2v / kling-v1.6 / wan-i2v)
+  const falResult = await tryFalVideo({
+    prompt: options.prompt,
+    keyframePath: kfPath,
+    keyframeUrl: kfUrl,
+    keyframeModel: kfModel,
+    durationSec: options.durationSec,
+    aspectRatio: options.aspectRatio,
+    resolution: options.resolution,
+    seed: options.seed,
+    imageModel: options.imageModel,
+    restyle: options.restyle,
+    audioCue: options.audioCue,
+    audioPath: options.audioPath,
+    outputPrefix,
+    attempts,
+  });
+  if (falResult) return falResult;
+
+  // Priority 3: Replicate (wan-2.1-t2v-480p / minimax/video-01)
+  const replicateResult = await tryReplicateVideo({
+    prompt: options.prompt,
+    keyframePath: kfPath,
+    keyframeUrl: kfUrl,
+    keyframeModel: kfModel,
+    durationSec: options.durationSec,
+    aspectRatio: options.aspectRatio,
+    seed: options.seed,
+    restyle: options.restyle,
+    audioCue: options.audioCue,
+    audioPath: options.audioPath,
+    outputPrefix,
+    attempts,
+  });
+  if (replicateResult) return replicateResult;
+
+  // Priority 4: NVIDIA Hosted Video NIM (when enabled on account)
+  const videoModel = options.preferWorldModel ? env.nvidiaWorldModel : env.nvidiaVideoModel;
+  const allowFallback =
+    options.allowStaticFallback !== undefined
+      ? options.allowStaticFallback
+      : env.allowStaticFfmpegFallback;
+
+  if (env.nvidiaApiKey.length > 8) {
+    // Generate an NVIDIA FLUX/Qwen keyframe if we don't already have one
+    if (!kfPath) {
+      const img = await generateNvidiaImage({
+        prompt: options.prompt,
+        aspectRatio: options.aspectRatio,
+        model: options.imageModel,
+        seed: options.seed,
+        prefix: 'kf',
+      });
+      kfPath = img.filePath;
+      kfUrl = img.url;
+      kfBase64 = img.base64;
+      kfModel = img.model;
+    } else if (!kfBase64) {
+      const buf = await fsp.readFile(kfPath);
+      kfBase64 = buf.toString('base64');
+    }
+
+    const endpoint = `${env.nvidiaGenaiBaseUrl}/${videoModel}`;
+    try {
+      const payload: Record<string, unknown> = options.preferWorldModel
+        ? {
+            prompt: sanitizePrompt(options.prompt, 500),
+            image: `data:image/jpeg;base64,${kfBase64.slice(0, 240_000)}`,
+          }
+        : {
+            prompt: sanitizePrompt(options.prompt, 500),
+            image: `data:image/jpeg;base64,${kfBase64.slice(0, 240_000)}`,
+            seed: options.seed ?? Math.floor(Math.random() * 100000),
+          };
+
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${env.nvidiaApiKey}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(25_000),
+      });
+
+      if (resp.ok) {
+        const ct = resp.headers.get('content-type') || '';
+        if (ct.includes('video/mp4')) {
+          const buf = Buffer.from(await resp.arrayBuffer());
+          const saved = await saveBase64ToOutput(
+            `data:video/mp4;base64,${buf.toString('base64')}`,
+            `${outputPrefix}_hosted`,
+            'mp4'
+          );
+          recordNvidiaHostedVideoStatus('active');
+          attempts.push(`nvidia-hosted-video (${videoModel}): succeeded`);
+          return await finalizeDiffusionVideo({
+            rawVideoPath: saved.filePath,
+            renderBackend: 'nvidia-hosted-video',
+            videoModelAttempted: videoModel,
+            keyframeModel: kfModel,
+            existingThumbPath: kfPath,
+            existingThumbUrl: kfUrl,
+            restyle: options.restyle,
+            audioCue: options.audioCue,
+            audioPath: options.audioPath,
+            outputPrefix,
+            providerAttempts: attempts,
+          });
+        } else {
+          const json = (await resp.json()) as Record<string, unknown>;
+          const videoB64 = (json.video as string) || (json.mp4 as string);
+          if (typeof videoB64 === 'string' && videoB64.length > 500) {
+            const saved = await saveBase64ToOutput(
+              videoB64.startsWith('data:') ? videoB64 : `data:video/mp4;base64,${videoB64}`,
+              `${outputPrefix}_hosted`,
+              'mp4'
+            );
+            recordNvidiaHostedVideoStatus('active');
+            attempts.push(`nvidia-hosted-video (${videoModel}): succeeded`);
+            return await finalizeDiffusionVideo({
+              rawVideoPath: saved.filePath,
+              renderBackend: 'nvidia-hosted-video',
+              videoModelAttempted: videoModel,
+              keyframeModel: kfModel,
+              existingThumbPath: kfPath,
+              existingThumbUrl: kfUrl,
+              restyle: options.restyle,
+              audioCue: options.audioCue,
+              audioPath: options.audioPath,
+              outputPrefix,
+              providerAttempts: attempts,
+            });
+          }
+          recordNvidiaHostedVideoStatus('unavailable', 'non-video payload');
+          attempts.push(`nvidia-hosted-video (${videoModel}): returned non-video payload`);
+        }
+      } else {
+        const detail = extractErrorDetail(await resp.text());
+        recordNvidiaHostedVideoStatus('unavailable', `HTTP ${resp.status}`);
+        attempts.push(
+          `nvidia-hosted-video (${videoModel}): HTTP ${resp.status}${detail ? ` (${detail})` : ''}`
+        );
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'network error';
+      recordNvidiaHostedVideoStatus('unavailable', msg);
+      attempts.push(`nvidia-hosted-video (${videoModel}): unavailable (${msg})`);
+    }
+  } else {
+    attempts.push('nvidia-hosted-video: unconfigured (NVIDIA_API_KEY not set)');
+  }
+
+  // Stop silently faking video with a single frozen image unless explicitly opted into Storyboard Preview Mode
+  if (!allowFallback) {
+    throw new VideoDiffusionUnavailableError(attempts, kfUrl);
+  }
+
+  // Explicit Storyboard / Ken Burns Preview Mode fallback
   if (!kfPath) {
+    requireApiKey();
     const img = await generateNvidiaImage({
       prompt: options.prompt,
       aspectRatio: options.aspectRatio,
       model: options.imageModel,
       seed: options.seed,
-      prefix: 'kf',
+      prefix: 'kf_sb',
     });
     kfPath = img.filePath;
     kfUrl = img.url;
-    kfBase64 = img.base64;
     kfModel = img.model;
-  } else if (!kfBase64) {
-    const buf = await fsp.readFile(kfPath);
-    kfBase64 = buf.toString('base64');
   }
 
-  const videoModel = options.preferWorldModel ? env.nvidiaWorldModel : env.nvidiaVideoModel;
-  const endpoint = `${env.nvidiaGenaiBaseUrl}/${videoModel}`;
-  let fallbackReason: string | undefined;
-
-  // Try hosted NVIDIA video model first
-  try {
-    const payload: Record<string, unknown> = options.preferWorldModel
-      ? {
-          prompt: sanitizePrompt(options.prompt, 500),
-          image: `data:image/jpeg;base64,${kfBase64.slice(0, 240_000)}`,
-        }
-      : {
-          prompt: sanitizePrompt(options.prompt, 500),
-          image: `data:image/jpeg;base64,${kfBase64.slice(0, 240_000)}`,
-          seed: options.seed ?? Math.floor(Math.random() * 100000),
-        };
-
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(25_000),
-    });
-
-    if (resp.ok) {
-      const ct = resp.headers.get('content-type') || '';
-      if (ct.includes('video/mp4')) {
-        const buf = Buffer.from(await resp.arrayBuffer());
-        const saved = await saveBase64ToOutput(
-          `data:video/mp4;base64,${buf.toString('base64')}`,
-          options.outputPrefix || 'hosted_vid',
-          'mp4'
-        );
-        const info = await probeMedia(saved.filePath);
-        return {
-          filePath: saved.filePath,
-          url: saved.url,
-          thumbnailUrl: kfUrl || '',
-          thumbnailPath: kfPath,
-          width: info.width,
-          height: info.height,
-          duration: info.duration,
-          renderBackend: 'nvidia-hosted-video',
-          keyframeModel: kfModel,
-          videoModelAttempted: videoModel,
-        };
-      } else {
-        const json = (await resp.json()) as Record<string, unknown>;
-        const videoB64 = (json.video as string) || (json.mp4 as string);
-        if (typeof videoB64 === 'string' && videoB64.length > 500) {
-          const saved = await saveBase64ToOutput(
-            videoB64.startsWith('data:') ? videoB64 : `data:video/mp4;base64,${videoB64}`,
-            options.outputPrefix || 'hosted_vid',
-            'mp4'
-          );
-          const info = await probeMedia(saved.filePath);
-          return {
-            filePath: saved.filePath,
-            url: saved.url,
-            thumbnailUrl: kfUrl || '',
-            thumbnailPath: kfPath,
-            width: info.width,
-            height: info.height,
-            duration: info.duration,
-            renderBackend: 'nvidia-hosted-video',
-            keyframeModel: kfModel,
-            videoModelAttempted: videoModel,
-          };
-        }
-        fallbackReason = `${videoModel} returned non-video payload; synthesized via FFmpeg`;
-      }
-    } else {
-      const detail = extractErrorDetail(await resp.text());
-      fallbackReason = `${videoModel} HTTP ${resp.status}${detail ? ` (${detail})` : ''}`;
-    }
-  } catch (err: unknown) {
-    fallbackReason = `${videoModel} unavailable (${err instanceof Error ? err.message : 'network'})`;
-  }
-
-  // Seamless high-bitrate libx264 FFmpeg synthesis from the real NVIDIA keyframe
   const synth = await synthesizeMotionClip({
     keyframePath: kfPath,
     durationSec: options.durationSec,
@@ -866,7 +2019,7 @@ export async function generateVideoSegmentFromKeyframe(options: {
     restyle: options.restyle,
     audioCue: options.audioCue,
     audioPath: options.audioPath,
-    outputPrefix: options.outputPrefix || 'cinegen',
+    outputPrefix,
   });
 
   return {
@@ -877,10 +2030,11 @@ export async function generateVideoSegmentFromKeyframe(options: {
     width: synth.width,
     height: synth.height,
     duration: synth.duration,
-    renderBackend: 'nvidia-keyframe+ffmpeg-synthesis',
+    renderBackend: 'storyboard-preview',
     keyframeModel: kfModel,
     videoModelAttempted: videoModel,
-    fallbackReason,
+    providerAttempts: attempts,
+    fallbackReason: attempts.join(' | '),
   };
 }
 

@@ -23,6 +23,14 @@ export interface EnvConfig {
   nvidiaImageFallbackModels: string[];
   nvidiaVideoModel: string;
   nvidiaWorldModel: string;
+  comfyuiUrl: string;
+  comfyuiVideoWorkflow: 'wan2.1' | 'ltx-video';
+  falKey: string;
+  falT2vModel: string;
+  falI2vModel: string;
+  replicateApiToken: string;
+  replicateVideoModel: string;
+  allowStaticFfmpegFallback: boolean;
 }
 
 const DEPRECATED_MODELS = new Set([
@@ -48,11 +56,23 @@ function parseList(raw: string | undefined, fallback: string[]): string[] {
   return items.length > 0 ? items : fallback;
 }
 
+function parseBoolEnv(raw: string | undefined, fallback: boolean): boolean {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const v = raw.trim().toLowerCase();
+  if (['true', '1', 'yes', 'on'].includes(v)) return true;
+  if (['false', '0', 'no', 'off'].includes(v)) return false;
+  return fallback;
+}
+
 export function getEnv(): EnvConfig {
   const outputDir = path.resolve(process.cwd(), process.env.OUTPUT_DIR?.trim() || './outputs');
   const uploadsDir = path.join(outputDir, 'uploads');
   fs.mkdirSync(outputDir, { recursive: true });
   fs.mkdirSync(uploadsDir, { recursive: true });
+
+  const workflowRaw = (process.env.COMFYUI_VIDEO_WORKFLOW?.trim() || 'wan2.1').toLowerCase();
+  const comfyuiVideoWorkflow: 'wan2.1' | 'ltx-video' =
+    workflowRaw === 'ltx-video' || workflowRaw === 'ltx' ? 'ltx-video' : 'wan2.1';
 
   return {
     appName: process.env.APP_NAME?.trim() || 'Cinegen Studio',
@@ -89,6 +109,15 @@ export function getEnv(): EnvConfig {
     ]),
     nvidiaVideoModel: cleanModel(process.env.NVIDIA_VIDEO_MODEL, 'wan-ai/wan2.2-animate-2-14b'),
     nvidiaWorldModel: cleanModel(process.env.NVIDIA_WORLD_MODEL, 'nvidia/cosmos-1_0-diffusion-7b'),
+    comfyuiUrl: (process.env.COMFYUI_URL?.trim() || '').replace(/\/+$/, ''),
+    comfyuiVideoWorkflow,
+    falKey: process.env.FAL_KEY?.trim() || '',
+    falT2vModel: process.env.FAL_T2V_MODEL?.trim() || 'fal-ai/wan-t2v',
+    falI2vModel: process.env.FAL_I2V_MODEL?.trim() || 'fal-ai/wan-i2v',
+    replicateApiToken: process.env.REPLICATE_API_TOKEN?.trim() || '',
+    replicateVideoModel:
+      process.env.REPLICATE_VIDEO_MODEL?.trim() || 'wan-video/wan-2.1-t2v-480p',
+    allowStaticFfmpegFallback: parseBoolEnv(process.env.ALLOW_STATIC_FFMPEG_FALLBACK, false),
   };
 }
 
@@ -102,6 +131,33 @@ function checkBinary(cmd: string, args: string[] = ['-version']): { available: b
   } catch {
     return { available: false };
   }
+}
+
+export type VideoProviderStatus = 'active' | 'unreachable' | 'unconfigured' | 'account-gated';
+
+export interface VideoDiffusionProviderEntry {
+  priority: 1 | 2 | 3 | 4;
+  provider: 'comfyui' | 'fal' | 'replicate' | 'nvidia-hosted';
+  engineBadge: string;
+  label: string;
+  status: VideoProviderStatus;
+  configured: boolean;
+  active: boolean;
+  envVar: string;
+  endpoint?: string;
+  models: string[];
+  keyPreview?: string;
+  note?: string;
+}
+
+export interface VideoDiffusionHealth {
+  hasRealVideoBackend: boolean;
+  primaryEngine: string;
+  activeEngines: string[];
+  unconfiguredEngines: string[];
+  allowStaticFfmpegFallback: boolean;
+  warning: string | null;
+  providers: VideoDiffusionProviderEntry[];
 }
 
 export interface ProviderHealth {
@@ -130,6 +186,7 @@ export interface ProviderHealth {
       world: string;
     };
   };
+  videoDiffusion: VideoDiffusionHealth;
   engines: {
     ffmpeg: { available: boolean; version?: string };
     ffprobe: { available: boolean; version?: string };
@@ -147,6 +204,171 @@ export interface ProviderHealth {
 }
 
 let cachedBinaryStatus: ProviderHealth['engines'] | null = null;
+let cachedComfyReachable: { url: string; reachable: boolean; checkedAt: number } | null = null;
+let lastNvidiaVideoProbe: { status: 'unknown' | 'active' | 'unavailable'; detail?: string } = {
+  status: 'unknown',
+};
+
+export function recordNvidiaHostedVideoStatus(
+  status: 'active' | 'unavailable',
+  detail?: string
+): void {
+  lastNvidiaVideoProbe = { status, detail };
+}
+
+export async function probeComfyUIReachable(url: string, forceRefresh: boolean = false): Promise<boolean> {
+  const cleanUrl = url.trim().replace(/\/+$/, '');
+  if (!cleanUrl) return false;
+  if (
+    !forceRefresh &&
+    cachedComfyReachable &&
+    cachedComfyReachable.url === cleanUrl &&
+    Date.now() - cachedComfyReachable.checkedAt < 10_000
+  ) {
+    return cachedComfyReachable.reachable;
+  }
+  try {
+    const resp = await fetch(`${cleanUrl}/system_stats`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(1500),
+    });
+    const reachable = resp.ok;
+    cachedComfyReachable = { url: cleanUrl, reachable, checkedAt: Date.now() };
+    return reachable;
+  } catch {
+    cachedComfyReachable = { url: cleanUrl, reachable: false, checkedAt: Date.now() };
+    return false;
+  }
+}
+
+function maskKey(val: string): string {
+  if (!val || val.length < 8) return 'not-set';
+  return `${val.slice(0, 6)}...${val.slice(-4)}`;
+}
+
+export function resolveFalEngineBadge(modelId: string, isI2v: boolean = false): string {
+  const lower = modelId.toLowerCase();
+  if (lower.includes('kling')) return 'kling-v1.6';
+  if (isI2v || lower.includes('i2v')) return 'wan-2.1-i2v';
+  return 'wan-2.1-t2v';
+}
+
+export function resolveReplicateEngineBadge(modelId: string): string {
+  const lower = modelId.toLowerCase();
+  if (lower.includes('minimax')) return 'minimax/video-01';
+  return 'wan-2.1-t2v';
+}
+
+function buildVideoDiffusionHealth(env: EnvConfig, comfyReachable: boolean): VideoDiffusionHealth {
+  const comfyConfigured = Boolean(env.comfyuiUrl);
+  const falConfigured = env.falKey.length > 6;
+  const replicateConfigured = env.replicateApiToken.length > 6;
+  const nvidiaConfigured = env.nvidiaApiKey.length > 8;
+
+  const falBadge = resolveFalEngineBadge(env.falT2vModel, false);
+  const repBadge = resolveReplicateEngineBadge(env.replicateVideoModel);
+
+  const nvidiaStatus: VideoProviderStatus = !nvidiaConfigured
+    ? 'unconfigured'
+    : lastNvidiaVideoProbe.status === 'active'
+    ? 'active'
+    : 'account-gated';
+
+  const providers: VideoDiffusionProviderEntry[] = [
+    {
+      priority: 1,
+      provider: 'comfyui',
+      engineBadge: 'comfyui-local',
+      label: 'Local ComfyUI (Wan 2.1 / LTX-Video)',
+      status: !comfyConfigured ? 'unconfigured' : comfyReachable ? 'active' : 'unreachable',
+      configured: comfyConfigured,
+      active: comfyConfigured && comfyReachable,
+      envVar: 'COMFYUI_URL',
+      endpoint: env.comfyuiUrl || undefined,
+      models: [env.comfyuiVideoWorkflow === 'ltx-video' ? 'ltx-video' : 'wan-2.1', 'wan-2.1-i2v'],
+      note: !comfyConfigured
+        ? 'Set COMFYUI_URL (e.g. http://127.0.0.1:8188) for local Wan 2.1 / LTX-Video diffusion.'
+        : comfyReachable
+        ? `Connected to ${env.comfyuiUrl} (${env.comfyuiVideoWorkflow})`
+        : `Configured (${env.comfyuiUrl}) but unreachable on /system_stats`,
+    },
+    {
+      priority: 2,
+      provider: 'fal',
+      engineBadge: falBadge,
+      label: 'Fal.ai Video Diffusion (Wan 2.1 / Kling v1.6)',
+      status: falConfigured ? 'active' : 'unconfigured',
+      configured: falConfigured,
+      active: falConfigured,
+      envVar: 'FAL_KEY',
+      endpoint: 'https://queue.fal.run',
+      models: [env.falT2vModel, 'fal-ai/kling-video/v1.6/standard/text-to-video', env.falI2vModel],
+      keyPreview: maskKey(env.falKey),
+      note: falConfigured
+        ? `Active T2V (${env.falT2vModel}) & I2V (${env.falI2vModel})`
+        : 'Add FAL_KEY in .env to enable Fal.ai Wan 2.1 / Kling v1.6 real video diffusion.',
+    },
+    {
+      priority: 3,
+      provider: 'replicate',
+      engineBadge: repBadge,
+      label: 'Replicate Video Diffusion (Wan 2.1 / Minimax Video-01)',
+      status: replicateConfigured ? 'active' : 'unconfigured',
+      configured: replicateConfigured,
+      active: replicateConfigured,
+      envVar: 'REPLICATE_API_TOKEN',
+      endpoint: 'https://api.replicate.com/v1/models',
+      models: [env.replicateVideoModel, 'minimax/video-01'],
+      keyPreview: maskKey(env.replicateApiToken),
+      note: replicateConfigured
+        ? `Active model: ${env.replicateVideoModel}`
+        : 'Add REPLICATE_API_TOKEN in .env to enable Replicate Wan 2.1 / Minimax Video-01.',
+    },
+    {
+      priority: 4,
+      provider: 'nvidia-hosted',
+      engineBadge: 'nvidia-hosted-video',
+      label: 'NVIDIA Hosted Video NIM',
+      status: nvidiaStatus,
+      configured: nvidiaConfigured,
+      active: nvidiaConfigured && lastNvidiaVideoProbe.status === 'active',
+      envVar: 'NVIDIA_VIDEO_MODEL',
+      endpoint: `${env.nvidiaGenaiBaseUrl}/${env.nvidiaVideoModel}`,
+      models: [env.nvidiaVideoModel, env.nvidiaWorldModel],
+      keyPreview: maskKey(env.nvidiaApiKey),
+      note: !nvidiaConfigured
+        ? 'Add NVIDIA_API_KEY in .env.'
+        : lastNvidiaVideoProbe.status === 'active'
+        ? `Hosted video NIM verified (${env.nvidiaVideoModel})`
+        : lastNvidiaVideoProbe.status === 'unavailable'
+        ? `Hosted video endpoint unavailable (${lastNvidiaVideoProbe.detail || 'HTTP 404'}). NVIDIA_API_KEY still powers Director, Super VL, Agent Chat, and FLUX/Qwen keyframes.`
+        : `Account-gated NIM endpoint (${env.nvidiaVideoModel}); attempted as Priority 4 if enabled on account. NVIDIA_API_KEY always powers Director, Super VL, Agent, and FLUX/Qwen images.`,
+    },
+  ];
+
+  const activeProviders = providers.filter((p) => p.active);
+  const unconfiguredProviders = providers.filter((p) => !p.active);
+  const hasRealVideoBackend = activeProviders.length > 0;
+  const primaryEngine = hasRealVideoBackend
+    ? activeProviders[0].engineBadge
+    : env.allowStaticFfmpegFallback
+    ? 'storyboard-preview'
+    : 'none';
+
+  const warning = hasRealVideoBackend
+    ? null
+    : 'Real video motion requires an active video diffusion backend (add FAL_KEY, REPLICATE_API_TOKEN, or local COMFYUI_URL in .env, or enable Storyboard Preview Mode).';
+
+  return {
+    hasRealVideoBackend,
+    primaryEngine,
+    activeEngines: activeProviders.map((p) => p.engineBadge),
+    unconfiguredEngines: unconfiguredProviders.map((p) => `${p.provider}:${p.status}`),
+    allowStaticFfmpegFallback: env.allowStaticFfmpegFallback,
+    warning,
+    providers,
+  };
+}
 
 export function detectSystemEngines(): ProviderHealth['engines'] {
   if (cachedBinaryStatus) return cachedBinaryStatus;
@@ -163,13 +385,23 @@ export function detectSystemEngines(): ProviderHealth['engines'] {
   return cachedBinaryStatus;
 }
 
-export function getProviderHealth(): ProviderHealth {
+export function getProviderHealth(comfyReachableOverride?: boolean): ProviderHealth {
   const env = getEnv();
   const engines = detectSystemEngines();
   const configured = env.nvidiaApiKey.length > 8;
   const keyPreview = configured
     ? `${env.nvidiaApiKey.slice(0, 8)}...${env.nvidiaApiKey.slice(-4)}`
     : 'not-set';
+  const comfyReachable =
+    comfyReachableOverride !== undefined
+      ? comfyReachableOverride
+      : Boolean(
+          env.comfyuiUrl &&
+            cachedComfyReachable &&
+            cachedComfyReachable.url === env.comfyuiUrl &&
+            cachedComfyReachable.reachable
+        );
+  const videoDiffusion = buildVideoDiffusionHealth(env, comfyReachable);
 
   return {
     appName: env.appName,
@@ -197,6 +429,7 @@ export function getProviderHealth(): ProviderHealth {
         world: env.nvidiaWorldModel,
       },
     },
+    videoDiffusion,
     engines,
     studioModels: [
       {
@@ -308,6 +541,12 @@ export function getProviderHealth(): ProviderHealth {
       },
     ],
   };
+}
+
+export async function getProviderHealthAsync(): Promise<ProviderHealth> {
+  const env = getEnv();
+  const comfyReachable = env.comfyuiUrl ? await probeComfyUIReachable(env.comfyuiUrl, true) : false;
+  return getProviderHealth(comfyReachable);
 }
 
 export const ASPECT_RATIO_VALUES: Record<AspectRatioKey, [number, number]> = {

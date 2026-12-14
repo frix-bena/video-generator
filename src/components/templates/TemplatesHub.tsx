@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Loader2, Sparkles, Upload } from 'lucide-react';
-import { type StudioJob, submitStudioJob, uploadLocalFile } from '../../state/studioStore.ts';
+import { type StudioJob, submitStudioJob, uploadLocalFile, useStudioStore } from '../../state/studioStore.ts';
 import { MediaCard } from '../layout/MediaCard.tsx';
+import { VideoEngineBanner, normalizeVideoEngineBadge } from '../layout/VideoEngineBanner.tsx';
 import { safeFetchJson } from '../../utils/safeFetchJson.ts';
 
 interface VideoTemplate {
@@ -16,6 +17,7 @@ interface VideoTemplate {
 }
 
 export const TemplatesHub: React.FC = () => {
+  const store = useStudioStore();
   const [templates, setTemplates] = useState<VideoTemplate[]>([]);
   const [activeCategory, setActiveCategory] = useState<string>('All');
   const [selected, setSelected] = useState<VideoTemplate | null>(null);
@@ -53,6 +55,7 @@ export const TemplatesHub: React.FC = () => {
           photo: photoUrl || undefined,
           subject: subject.trim() || selected.name,
           resolution,
+          allowStaticFallback: store.storyboardPreviewMode,
         },
         setLiveJob
       );
@@ -161,12 +164,15 @@ export const TemplatesHub: React.FC = () => {
                 {busy ? `${liveJob?.stage || 'Rendering...'} (${liveJob?.progress ?? 0}%)` : `Render "${selected.name}"`}
               </button>
 
+              <VideoEngineBanner lastJob={liveJob} errorText={error} />
+
               {liveJob?.outputUrl && (
                 <MediaCard
                   url={liveJob.outputUrl}
                   type="video"
                   title={liveJob.title}
-                  subtitle={liveJob.renderBackend}
+                  subtitle={normalizeVideoEngineBadge(liveJob.renderBackend)}
+                  engineBadge={liveJob.renderBackend}
                   thumbnailUrl={liveJob.thumbnailUrl}
                 />
               )}

@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
 import { Download, Loader2, Megaphone, RefreshCw, Sparkles, Upload } from 'lucide-react';
-import { type StudioJob, submitStudioJob, uploadLocalFile } from '../../state/studioStore.ts';
+import { type StudioJob, submitStudioJob, uploadLocalFile, useStudioStore } from '../../state/studioStore.ts';
 import { MediaCard } from '../layout/MediaCard.tsx';
+import { VideoEngineBanner } from '../layout/VideoEngineBanner.tsx';
 
 type GrowthTab = 'catalog' | 'remake';
 
 export const GrowthStudio: React.FC = () => {
+  const store = useStudioStore();
   const [tab, setTab] = useState<GrowthTab>('catalog');
 
   // Catalog Batch Ads state
@@ -70,6 +72,7 @@ export const GrowthStudio: React.FC = () => {
             aspectRatios,
             durationSec,
             language,
+            allowStaticFallback: store.storyboardPreviewMode,
           },
           setLiveJob
         );
@@ -83,6 +86,7 @@ export const GrowthStudio: React.FC = () => {
             productImage: remakeProductImage || undefined,
             productTitle: remakeTitle,
             instructions: remakeInstructions,
+            allowStaticFallback: store.storyboardPreviewMode,
           },
           setLiveJob
         );
@@ -268,6 +272,7 @@ export const GrowthStudio: React.FC = () => {
         </div>
 
         <div className="cg-col">
+          <VideoEngineBanner lastJob={liveJob} errorText={error} />
           {(metaJsonUrl || metaCsvUrl) && (
             <div className="cg-panel cg-between">
               <div>
@@ -299,6 +304,7 @@ export const GrowthStudio: React.FC = () => {
                   title={a.label || liveJob?.title}
                   subtitle={`${a.aspectRatio || ''} • ${a.duration ? `${a.duration.toFixed(1)}s` : ''}`}
                   badge={a.aspectRatio || 'AD'}
+                  engineBadge={liveJob?.renderBackend}
                 />
               ))}
             </div>

@@ -20,6 +20,7 @@ import {
   useStudioStore,
 } from '../../state/studioStore.ts';
 import { MediaCard } from '../layout/MediaCard.tsx';
+import { VideoEngineBadgePill, VideoEngineBanner } from '../layout/VideoEngineBanner.tsx';
 import { safeFetchJson } from '../../utils/safeFetchJson.ts';
 
 interface WorldStep {
@@ -92,7 +93,14 @@ export const WorldR2Studio: React.FC = () => {
       const data = await safeFetchJson<WorldSession>('/api/v2/world/r2/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt, seedImage: seedImage || undefined, aspectRatio, resolution, ambientAudio }),
+        body: JSON.stringify({
+          prompt,
+          seedImage: seedImage || undefined,
+          aspectRatio,
+          resolution,
+          ambientAudio,
+          allowStaticFallback: store.storyboardPreviewMode,
+        }),
       });
       setSession(data);
       setActiveStepIdx(0);
@@ -113,7 +121,11 @@ export const WorldR2Studio: React.FC = () => {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action, mutationPrompt: mutation }),
+          body: JSON.stringify({
+            action,
+            mutationPrompt: mutation,
+            allowStaticFallback: store.storyboardPreviewMode,
+          }),
         }
       );
       setSession(data.session);
@@ -313,6 +325,7 @@ export const WorldR2Studio: React.FC = () => {
         </div>
 
         <div className="cg-col">
+          <VideoEngineBanner errorText={error} />
           {activeStep ? (
             <div className="cg-panel cg-col">
               <div className="cg-between">
@@ -322,7 +335,7 @@ export const WorldR2Studio: React.FC = () => {
                     Session {session?.sessionId} • Step #{activeStep.stepIndex + 1} ({activeStep.action})
                   </span>
                 </div>
-                <span className="cg-badge">{activeStep.renderBackend}</span>
+                <VideoEngineBadgePill engine={activeStep.renderBackend} />
               </div>
 
               <video

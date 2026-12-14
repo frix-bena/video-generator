@@ -173,6 +173,7 @@ export const CinegenCanvas: React.FC = () => {
           edges,
           targetNodeId,
           projectMemory: store.projectMemory,
+          allowStaticFallback: store.storyboardPreviewMode,
         },
         (j) => setStatusMsg(`${j.stage} (${j.progress}%)`)
       );

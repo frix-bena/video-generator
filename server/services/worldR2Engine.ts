@@ -81,6 +81,7 @@ class WorldR2Engine {
     resolution?: string;
     ambientAudio?: boolean;
     stepDurationSec?: number;
+    allowStaticFallback?: boolean;
   }): Promise<WorldR2Session> {
     const sessionId = `r2_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
     const aspectRatio = params.aspectRatio || '16:9';
@@ -131,6 +132,7 @@ class WorldR2Engine {
       audioCue: ambientAudio ? worldStateSummary : undefined,
       preferWorldModel: true,
       outputPrefix: `r2_${sessionId}_s0`,
+      allowStaticFallback: params.allowStaticFallback,
     });
 
     const now = new Date().toISOString();
@@ -168,6 +170,7 @@ class WorldR2Engine {
     action: WorldActionKey;
     mutationPrompt?: string;
     stepDurationSec?: number;
+    allowStaticFallback?: boolean;
   }): Promise<{ session: WorldR2Session; step: WorldR2StepRecord }> {
     const session = this.sessions.get(params.sessionId);
     if (!session) {
@@ -213,6 +216,7 @@ class WorldR2Engine {
       audioCue: session.ambientAudio ? nextPrompt : undefined,
       preferWorldModel: true,
       outputPrefix: `r2_${session.sessionId}_s${stepIndex}`,
+      allowStaticFallback: params.allowStaticFallback,
     });
 
     const now = new Date().toISOString();

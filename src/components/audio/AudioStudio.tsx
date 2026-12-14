@@ -8,6 +8,7 @@ import {
   useStudioStore,
 } from '../../state/studioStore.ts';
 import { MediaCard } from '../layout/MediaCard.tsx';
+import { VideoEngineBanner, normalizeVideoEngineBadge } from '../layout/VideoEngineBanner.tsx';
 import { safeFetchJson } from '../../utils/safeFetchJson.ts';
 
 type AudioTab = 'lipsync' | 'sfx' | 'vibemv';
@@ -139,6 +140,7 @@ export const AudioStudio: React.FC = () => {
             aspectRatio: mvRatio,
             resolution: mvRes,
             burnCaptions,
+            allowStaticFallback: store.storyboardPreviewMode,
           },
           setLiveJob
         );
@@ -403,15 +405,17 @@ export const AudioStudio: React.FC = () => {
         </div>
 
         <div className="cg-col">
+          {tab === 'vibemv' && <VideoEngineBanner lastJob={liveJob} errorText={error} />}
           {liveJob?.outputUrl ? (
             <MediaCard
               url={liveJob.outputUrl}
               type={liveJob.outputUrl.endsWith('.wav') ? 'audio' : 'video'}
               title={liveJob.title}
-              subtitle={liveJob.renderBackend || liveJob.kind}
+              subtitle={normalizeVideoEngineBadge(liveJob.renderBackend) || liveJob.kind}
               thumbnailUrl={liveJob.thumbnailUrl}
               subtitleUrl={liveJob.subtitleUrl}
               badge={tab.toUpperCase()}
+              engineBadge={liveJob.renderBackend}
             />
           ) : (
             <div className="cg-panel cg-col" style={{ alignItems: 'center', padding: 36, textAlign: 'center' }}>

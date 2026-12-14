@@ -52,6 +52,7 @@ export interface VibeMvParams {
   resolution?: string;
   burnCaptions?: boolean;
   maxDurationSec?: number;
+  allowStaticFallback?: boolean;
   onProgress?: (progress: number, stage: string) => void;
 }
 
@@ -135,7 +136,7 @@ export async function generateVibeMusicVideo(params: VibeMvParams): Promise<{
 
   const sceneClips: string[] = [];
   let thumbnailUrl = '';
-  let renderBackend = 'nvidia-keyframe+ffmpeg-synthesis';
+  let renderBackend = 'storyboard-preview';
 
   for (let i = 0; i < sceneCount; i++) {
     const pct = 32 + Math.round((i / sceneCount) * 48);
@@ -166,11 +167,13 @@ export async function generateVibeMusicVideo(params: VibeMvParams): Promise<{
         camera: 'handheld-tracking',
         motionStrength: 0.75,
         outputPrefix: `vibemv_lip_${i}`,
+        allowStaticFallback: params.allowStaticFallback,
       });
       // Keep reference to lipShot in case needed, use rhythm-cut clip for seamless beat alignment
       void lipShot;
       sceneClips.push(clip.filePath);
       if (!thumbnailUrl) thumbnailUrl = clip.thumbnailUrl;
+      renderBackend = clip.renderBackend;
       continue;
     }
 
@@ -187,6 +190,7 @@ export async function generateVibeMusicVideo(params: VibeMvParams): Promise<{
       camera: cameras[i % cameras.length],
       motionStrength: 0.8,
       outputPrefix: `vibemv_scene_${i}`,
+      allowStaticFallback: params.allowStaticFallback,
     });
 
     sceneClips.push(clip.filePath);

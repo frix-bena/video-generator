@@ -1,0 +1,126 @@
+import React from 'react';
+import { AlertTriangle, CheckCircle2, Film } from 'lucide-react';
+import {
+  type StudioJob,
+  setStoryboardPreviewMode,
+  useStudioStore,
+} from '../../state/studioStore.ts';
+
+export function normalizeVideoEngineBadge(renderBackend?: string): string | undefined {
+  if (!renderBackend) return undefined;
+  if (renderBackend === 'nvidia-keyframe+ffmpeg-synthesis') return 'storyboard-preview';
+  return renderBackend;
+}
+
+export function isStoryboardBadge(renderBackend?: string): boolean {
+  const normalized = normalizeVideoEngineBadge(renderBackend);
+  return normalized === 'storyboard-preview';
+}
+
+export const VideoEngineBadgePill: React.FC<{ engine?: string; style?: React.CSSProperties }> = ({
+  engine,
+  style,
+}) => {
+  const normalized = normalizeVideoEngineBadge(engine);
+  if (!normalized) return null;
+  const isStoryboard = isStoryboardBadge(normalized);
+  const isRealDiffusion = [
+    'wan-2.1-t2v',
+    'wan-2.1-i2v',
+    'kling-v1.6',
+    'minimax/video-01',
+    'comfyui-local',
+    'nvidia-hosted-video',
+  ].includes(normalized);
+
+  const badgeClass = isStoryboard
+    ? 'cg-badge cg-badge-amber'
+    : isRealDiffusion
+    ? 'cg-badge cg-badge-emerald'
+    : 'cg-badge';
+
+  return (
+    <span className={badgeClass} style={style} title={`Active video engine: ${normalized}`}>
+      <Film size={11} />
+      {normalized}
+    </span>
+  );
+};
+
+export const VideoEngineBanner: React.FC<{
+  lastJob?: StudioJob | null;
+  errorText?: string | null;
+}> = ({ lastJob, errorText }) => {
+  const store = useStudioStore();
+  const vd = store.providers?.videoDiffusion;
+  const hasRealBackend = vd?.hasRealVideoBackend ?? false;
+  const isBackendError =
+    lastJob?.metadata?.errorCode === 'NO_VIDEO_DIFFUSION_BACKEND' ||
+    Boolean(errorText && errorText.includes('active video diffusion backend'));
+  const isStoryboardRender = isStoryboardBadge(lastJob?.renderBackend);
+
+  // Don't show warning if a real video diffusion backend is active and last render wasn't a fallback/error
+  if (hasRealBackend && !isBackendError && !isStoryboardRender) {
+    return null;
+  }
+
+  // Wait until provider health has loaded unless we already have an explicit backend error
+  if (!vd && !isBackendError && !isStoryboardRender) {
+    return null;
+  }
+
+  return (
+    <div className="cg-warning-banner" role="alert">
+      <div className="cg-row" style={{ alignItems: 'flex-start', flexWrap: 'nowrap', gap: 10 }}>
+        <AlertTriangle size={18} color="#E5A357" style={{ flexShrink: 0, marginTop: 1 }} />
+        <div className="cg-col" style={{ gap: 6, flex: 1 }}>
+          <div style={{ fontWeight: 700, color: '#FDE6C4' }}>
+            {isStoryboardRender
+              ? 'Storyboard / Ken Burns Preview Mode Active (Static Keyframe Motion)'
+              : 'Real Video Diffusion Backend Not Active'}
+          </div>
+          <div>
+            Real video motion requires an active video diffusion backend (add{' '}
+            <code>FAL_KEY</code>, <code>REPLICATE_API_TOKEN</code>, or local{' '}
+            <code>COMFYUI_URL</code> in <code>.env</code>, or enable Storyboard Preview Mode).
+          </div>
+
+          {vd && (
+            <div className="cg-row" style={{ gap: 6, marginTop: 2 }}>
+              {vd.providers.map((p) => (
+                <span
+                  key={p.provider}
+                  className={`cg-badge ${p.active ? 'cg-badge-emerald' : ''}`}
+                  style={{ fontSize: 10.5 }}
+                  title={p.note}
+                >
+                  {p.active && <CheckCircle2 size={10} />}
+                  P{p.priority} {p.provider}: {p.status}
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div className="cg-row" style={{ gap: 10, marginTop: 2 }}>
+            <label
+              className="cg-row"
+              style={{
+                cursor: 'pointer',
+                fontSize: 12,
+                fontWeight: 600,
+                color: '#F5EFEA',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={store.storyboardPreviewMode}
+                onChange={(e) => setStoryboardPreviewMode(e.target.checked)}
+              />
+              Enable Storyboard / Ken Burns Preview Mode (static keyframe fallback)
+            </label>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -122,6 +122,7 @@ export async function executeCanvasGraph(params: {
   edges: CanvasEdge[];
   targetNodeId?: string;
   projectMemory?: ProjectMemoryContext;
+  allowStaticFallback?: boolean;
   onProgress?: (progress: number, stage: string) => void;
 }): Promise<{
   outputs: Record<string, CanvasNodeOutput>;
@@ -289,6 +290,7 @@ export async function executeCanvasGraph(params: {
             seed: Math.floor(Math.random() * 999999),
             audioCue: node.data.nativeAudio !== false ? combinedPrompt : undefined,
             outputPrefix: `canvas_batch_${b}`,
+            allowStaticFallback: params.allowStaticFallback,
           });
           batchItems.push({
             label: `Take ${b + 1}`,
@@ -381,6 +383,7 @@ export async function executeCanvasGraph(params: {
             camera,
             audioCue: node.data.nativeAudio !== false ? combinedPrompt : undefined,
             outputPrefix: 'canvas_out',
+            allowStaticFallback: params.allowStaticFallback,
           });
           outputs[node.id] = {
             nodeId: node.id,

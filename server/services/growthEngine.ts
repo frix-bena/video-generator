@@ -115,6 +115,7 @@ export async function generateCatalogAdsBatch(params: {
   language?: string;
   speakerId?: string;
   brandTone?: string;
+  allowStaticFallback?: boolean;
   onProgress?: (progress: number, stage: string) => void;
 }): Promise<{
   product: ProductInfo;
@@ -204,7 +205,7 @@ export async function generateCatalogAdsBatch(params: {
   );
 
   const variants: RenderedAdVariant[] = [];
-  let renderBackend = 'nvidia-keyframe+ffmpeg-synthesis';
+  let renderBackend = 'storyboard-preview';
 
   for (let i = 0; i < ratios.length; i++) {
     const ratio = ratios[i];
@@ -227,6 +228,7 @@ export async function generateCatalogAdsBatch(params: {
         camera: shot.camera || (sIdx === 0 ? 'slow-push-in' : '360-orbit'),
         motionStrength: 0.72,
         outputPrefix: `ad_${ratio.replace(':', 'x')}_s${sIdx}`,
+        allowStaticFallback: params.allowStaticFallback,
       });
       shotClips.push(clip.filePath);
       if (!thumbUrl) thumbUrl = clip.thumbnailUrl;
@@ -319,6 +321,7 @@ export async function remakeReferenceAdVideo(params: {
   instructions?: string;
   aspectRatio?: string;
   resolution?: string;
+  allowStaticFallback?: boolean;
   onProgress?: (progress: number, stage: string) => void;
 }): Promise<{
   videoUrl: string;
@@ -372,7 +375,7 @@ export async function remakeReferenceAdVideo(params: {
 
   const clips: string[] = [];
   let thumbnailUrl = '';
-  let renderBackend = 'nvidia-keyframe+ffmpeg-synthesis';
+  let renderBackend = 'storyboard-preview';
   const cameras: CameraMovement[] = ['slow-push-in', 'handheld-tracking', '360-orbit', 'low-angle-hero'];
 
   for (let i = 0; i < plan.shots.length; i++) {
@@ -386,6 +389,7 @@ export async function remakeReferenceAdVideo(params: {
       camera: shot.camera || cameras[i % cameras.length],
       audioCue: shot.audioCue,
       outputPrefix: `remake_s${i}`,
+      allowStaticFallback: params.allowStaticFallback,
     });
     clips.push(clip.filePath);
     if (!thumbnailUrl) thumbnailUrl = clip.thumbnailUrl;
