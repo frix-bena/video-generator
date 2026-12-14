@@ -14,6 +14,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@gradio/client": "^2.9.0",
     "@types/canvas-confetti": "^1.9.0",
     "@types/multer": "^2.3.0",
     "@types/three": "^0.185.4",

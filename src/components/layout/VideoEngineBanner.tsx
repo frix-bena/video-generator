@@ -1,7 +1,8 @@
 import React from 'react';
-import { AlertTriangle, CheckCircle2, Film } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Film, KeyRound } from 'lucide-react';
 import {
   type StudioJob,
+  setBackendsModalOpen,
   setStoryboardPreviewMode,
   useStudioStore,
 } from '../../state/studioStore.ts';
@@ -27,6 +28,8 @@ export const VideoEngineBadgePill: React.FC<{ engine?: string; style?: React.CSS
   const isRealDiffusion = [
     'wan-2.1-t2v',
     'wan-2.1-i2v',
+    'wan-2.1',
+    'ltx-video-distilled',
     'kling-v1.6',
     'minimax/video-01',
     'comfyui-local',
@@ -102,6 +105,13 @@ export const VideoEngineBanner: React.FC<{
           )}
 
           <div className="cg-row" style={{ gap: 10, marginTop: 2 }}>
+            <button
+              type="button"
+              className="cg-btn cg-btn-primary cg-btn-sm"
+              onClick={() => setBackendsModalOpen(true)}
+            >
+              <KeyRound size={12} /> Open Backends &amp; Keys
+            </button>
             <label
               className="cg-row"
               style={{

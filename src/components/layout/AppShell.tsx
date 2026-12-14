@@ -16,6 +16,7 @@ import {
   ChevronUp,
   CheckCircle2,
   AlertCircle,
+  KeyRound,
   Loader2,
 } from 'lucide-react';
 import {
@@ -23,10 +24,12 @@ import {
   refreshJobs,
   refreshProviders,
   setActiveTab,
+  setBackendsModalOpen,
   toggleAgentDrawer,
   useStudioStore,
 } from '../../state/studioStore.ts';
 import { AgentDrawer } from '../agent/AgentDrawer.tsx';
+import { BackendsModal } from './BackendsModal.tsx';
 
 const NAV_ITEMS: Array<{ id: WorkspaceTab; label: string; icon: React.ReactNode }> = [
   { id: 'video', label: 'Video Studio', icon: <Film size={16} /> },
@@ -118,15 +121,18 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 <Loader2 size={12} className="spin" /> {runningJobs.length} Rendering ({runningJobs[0].progress}%)
               </span>
             )}
-            <span
+            <button
+              type="button"
               className={`cg-badge ${
                 store.providers?.videoDiffusion?.hasRealVideoBackend
                   ? 'cg-badge-emerald'
                   : 'cg-badge-amber'
               }`}
+              style={{ cursor: 'pointer' }}
+              onClick={() => setBackendsModalOpen(true)}
               title={
                 store.providers?.videoDiffusion?.warning ||
-                `Active video diffusion: ${store.providers?.videoDiffusion?.activeEngines.join(', ')}`
+                `Active video diffusion: ${store.providers?.videoDiffusion?.activeEngines.join(', ')} — click to configure`
               }
             >
               <Film size={12} />
@@ -136,7 +142,15 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 : store.storyboardPreviewMode
                 ? 'storyboard-preview'
                 : 'Unconfigured'}
-            </span>
+            </button>
+            <button
+              type="button"
+              className="cg-btn cg-btn-sm"
+              onClick={() => setBackendsModalOpen(true)}
+              title="Configure ComfyUI Colab, Hugging Face ZeroGPU, Fal.ai & Replicate live"
+            >
+              <KeyRound size={13} /> Backends &amp; Keys
+            </button>
             <span
               className={`cg-badge ${
                 store.providers?.nvidia.configured ? 'cg-badge-emerald' : 'cg-badge-danger'
@@ -274,6 +288,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       </div>
 
       {store.agentOpen && <AgentDrawer />}
+      {store.backendsModalOpen && <BackendsModal />}
     </div>
   );
 };

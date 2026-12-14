@@ -10,6 +10,10 @@ import {
   resolveReplicateEngineBadge,
 } from '../config/env.ts';
 import {
+  HfSpacesQuotaError,
+  generateVideoViaHfSpaces,
+} from './hfSpacesVideo.ts';
+import {
   type CameraMovement,
   type SubtitleSegment,
   type VideoRestyleKey,
@@ -72,6 +76,8 @@ export type VideoEngineBadge =
   | 'wan-2.1-i2v'
   | 'kling-v1.6'
   | 'minimax/video-01'
+  | 'ltx-video-distilled'
+  | 'wan-2.1'
   | 'nvidia-hosted-video'
   | 'storyboard-preview';
 
@@ -1109,10 +1115,12 @@ async function tryComfyUIVideo(options: {
       const isI2vWorkflow = Boolean(uploadedImageName && objectInfo['WanImageToVideo']);
       const unetName = firstMatchingModel(
         unetList,
-        isI2vWorkflow ? [/wan2\.1.*i2v/i, /wan.*i2v/i, /wan/i] : [/wan2\.1.*t2v/i, /wan.*t2v/i, /wan/i],
+        isI2vWorkflow
+          ? [/wan2\.1.*i2v/i, /wan.*i2v/i, /wan/i]
+          : [/wan2\.1.*t2v.*1\.3b/i, /wan2\.1.*t2v/i, /wan.*t2v/i, /wan/i],
         isI2vWorkflow
           ? 'wan2.1_i2v_480p_14B_fp8_e4m3fn.safetensors'
-          : 'wan2.1_t2v_1.3B_bf16.safetensors'
+          : 'wan2.1_t2v_1.3B_fp16.safetensors'
       );
       const clipName = firstMatchingModel(
         clipList,
@@ -1201,6 +1209,10 @@ async function tryComfyUIVideo(options: {
       decodedImagesRef = ['8', 0];
     }
 
+    const hasCreateAndSaveVideo =
+      (hasSaveVideo && Boolean(objectInfo['CreateVideo'])) ||
+      Object.keys(objectInfo).length === 0;
+
     if (hasVhs) {
       workflow['9'] = {
         class_type: 'VHS_VideoCombine',
@@ -1217,7 +1229,22 @@ async function tryComfyUIVideo(options: {
           save_output: true,
         },
       };
-    } else if (hasSaveVideo && objectInfo['CreateVideo']) {
+    } else if (hasCreateAndSaveVideo) {
+      const saveVideoCodecs = getInputList('SaveVideo', 'codec');
+      const codecChoice =
+        Array.isArray(saveVideoCodecs) && saveVideoCodecs.includes('h264')
+          ? 'h264'
+          : Array.isArray(saveVideoCodecs) && saveVideoCodecs.includes('auto')
+          ? 'auto'
+          : 'auto';
+      const saveVideoFormats = getInputList('SaveVideo', 'format');
+      const formatChoice =
+        Array.isArray(saveVideoFormats) && saveVideoFormats.includes('mp4')
+          ? 'mp4'
+          : Array.isArray(saveVideoFormats) && saveVideoFormats.includes('auto')
+          ? 'auto'
+          : 'mp4';
+
       workflow['90'] = {
         class_type: 'CreateVideo',
         inputs: { images: decodedImagesRef, fps },
@@ -1227,8 +1254,8 @@ async function tryComfyUIVideo(options: {
         inputs: {
           video: ['90', 0],
           filename_prefix: options.outputPrefix || 'cinegen_comfy',
-          format: 'mp4',
-          codec: 'h264',
+          format: formatChoice,
+          codec: codecChoice,
         },
       };
     } else {
@@ -1781,10 +1808,11 @@ async function tryReplicateVideo(options: {
 
 /**
  * 5. Real Multi-Provider Video Diffusion Pipeline:
- *    Priority 1: Local ComfyUI (COMFYUI_URL)
+ *    Priority 1: ComfyUI (COMFYUI_URL — local or Colab T4)
  *    Priority 2: Fal.ai (FAL_KEY)
  *    Priority 3: Replicate (REPLICATE_API_TOKEN)
- *    Priority 4: NVIDIA Hosted Video NIM (NVIDIA_VIDEO_MODEL)
+ *    Priority 4: Hugging Face ZeroGPU Free Spaces (LTX-Video Distilled / Wan 2.1 — ACTIVE BY DEFAULT)
+ *    Priority 5: NVIDIA Hosted Video NIM (NVIDIA_VIDEO_MODEL)
  *    Optional Fallback: Storyboard / Ken Burns Preview Mode (ONLY if allowStaticFallback === true)
  */
 export async function generateVideoSegmentFromKeyframe(options: {
@@ -1870,7 +1898,68 @@ export async function generateVideoSegmentFromKeyframe(options: {
   });
   if (replicateResult) return replicateResult;
 
-  // Priority 4: NVIDIA Hosted Video NIM (when enabled on account)
+  // Priority 4: Free Hugging Face ZeroGPU Spaces (Lightricks/ltx-video-distilled -> Wan-AI/Wan2.1 -> Fast Wan I2V)
+  let hfQuotaError: HfSpacesQuotaError | null = null;
+  try {
+    const hfResult = await generateVideoViaHfSpaces({
+      prompt: sanitizePrompt(options.prompt, 700),
+      keyframePath: kfPath,
+      keyframeUrl: kfUrl,
+      keyframeModel: kfModel,
+      durationSec: options.durationSec,
+      aspectRatio: options.aspectRatio,
+      resolution: options.resolution,
+      seed: options.seed,
+      restyle: options.restyle,
+      audioCue: options.audioCue,
+      audioPath: options.audioPath,
+      outputPrefix,
+      attempts,
+      ensureKeyframe:
+        env.nvidiaApiKey.length > 8
+          ? async () => {
+              if (kfPath && kfUrl) {
+                return { filePath: kfPath, url: kfUrl, model: kfModel };
+              }
+              const img = await generateNvidiaImage({
+                prompt: options.prompt,
+                aspectRatio: options.aspectRatio,
+                model: options.imageModel,
+                seed: options.seed,
+                prefix: 'kf_hf',
+              });
+              kfPath = img.filePath;
+              kfUrl = img.url;
+              kfBase64 = img.base64;
+              kfModel = img.model;
+              return { filePath: img.filePath, url: img.url, model: img.model };
+            }
+          : undefined,
+    });
+    return {
+      filePath: hfResult.filePath,
+      url: hfResult.url,
+      thumbnailUrl: hfResult.thumbnailUrl,
+      thumbnailPath: hfResult.thumbnailPath,
+      width: hfResult.width,
+      height: hfResult.height,
+      duration: hfResult.duration,
+      renderBackend: hfResult.renderBackend,
+      keyframeModel: hfResult.keyframeModel,
+      videoModelAttempted: `${hfResult.spaceId}${hfResult.endpoint}`,
+      providerAttempts: hfResult.providerAttempts,
+    };
+  } catch (err: unknown) {
+    if (err instanceof HfSpacesQuotaError) {
+      hfQuotaError = err;
+    } else {
+      attempts.push(
+        `hf-spaces-free: failed (${err instanceof Error ? err.message : String(err)})`
+      );
+    }
+  }
+
+  // Priority 5: NVIDIA Hosted Video NIM (when enabled on account)
   const videoModel = options.preferWorldModel ? env.nvidiaWorldModel : env.nvidiaVideoModel;
   const allowFallback =
     options.allowStaticFallback !== undefined
@@ -1990,6 +2079,9 @@ export async function generateVideoSegmentFromKeyframe(options: {
 
   // Stop silently faking video with a single frozen image unless explicitly opted into Storyboard Preview Mode
   if (!allowFallback) {
+    if (hfQuotaError) {
+      throw hfQuotaError;
+    }
     throw new VideoDiffusionUnavailableError(attempts, kfUrl);
   }
 

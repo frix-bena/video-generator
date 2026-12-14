@@ -46,8 +46,8 @@ export interface StudioJob {
 }
 
 export interface VideoDiffusionProviderClient {
-  priority: 1 | 2 | 3 | 4;
-  provider: 'comfyui' | 'fal' | 'replicate' | 'nvidia-hosted';
+  priority: 1 | 2 | 3 | 4 | 5;
+  provider: 'comfyui' | 'fal' | 'replicate' | 'hf-spaces-free' | 'nvidia-hosted';
   engineBadge: string;
   label: string;
   status: 'active' | 'unreachable' | 'unconfigured' | 'account-gated';
@@ -147,6 +147,7 @@ export interface StudioState {
   jobs: StudioJob[];
   projectMemory: ProjectMemory;
   agentOpen: boolean;
+  backendsModalOpen: boolean;
   transfer: TransferPayload | null;
   storyboardPreviewMode: boolean;
 }
@@ -181,6 +182,7 @@ let state: StudioState = {
   jobs: [],
   projectMemory: loadSavedMemory(),
   agentOpen: false,
+  backendsModalOpen: false,
   transfer: null,
   storyboardPreviewMode: false,
 };
@@ -206,6 +208,27 @@ export function setAgentOpen(open: boolean) {
 
 export function toggleAgentDrawer() {
   setState({ agentOpen: !state.agentOpen });
+}
+
+export function setBackendsModalOpen(open: boolean) {
+  setState({ backendsModalOpen: open });
+}
+
+export async function saveBackendSettings(payload: {
+  comfyuiUrl?: string;
+  hfToken?: string;
+  falKey?: string;
+  replicateToken?: string;
+}): Promise<ProviderHealthClient & { ok: boolean; updatedKeys: string[] }> {
+  const data = await safeFetchJson<
+    ProviderHealthClient & { ok: boolean; updatedKeys: string[] }
+  >('/api/v2/settings/backends', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  setState({ providers: data, appName: data.appName || state.appName });
+  return data;
 }
 
 export function setStoryboardPreviewMode(enabled: boolean) {
