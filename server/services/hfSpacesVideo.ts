@@ -225,8 +225,12 @@ function endpointReturnsVideo(def: GradioEndpointDef): boolean {
   return rets.some((r) => {
     const comp = (r.component || '').toLowerCase();
     const label = (r.label || '').toLowerCase();
-    return comp === 'video' || label.includes('video') || label.includes('output');
+    return comp === 'video' || (comp !== 'slider' && comp !== 'number' && label.includes('video'));
   });
+}
+
+function isHelperEndpoint(endpointName: string): boolean {
+  return /^\/?(handle_|update_|upload_|select_|lambda)/i.test(endpointName);
 }
 
 function endpointHasImageInput(def: GradioEndpointDef): boolean {
@@ -252,7 +256,9 @@ function selectEndpointFromSchema(
   hasImage: boolean
 ): { endpoint: string; def: GradioEndpointDef } | null {
   const named = Object.entries(schema.named_endpoints || {});
-  const videoEndpoints = named.filter(([, def]) => endpointReturnsVideo(def));
+  const videoEndpoints = named.filter(
+    ([ep, def]) => !isHelperEndpoint(ep) && endpointReturnsVideo(def)
+  );
 
   if (videoEndpoints.length === 0) {
     // Fallback: check unnamed endpoints
@@ -272,8 +278,19 @@ function selectEndpointFromSchema(
     );
     if (i2vExact) return { endpoint: i2vExact[0], def: i2vExact[1] };
 
+    // Next prefer any video generation endpoint that accepts both an Image and a Prompt
+    const withImageAndPrompt = videoEndpoints.find(
+      ([ep, def]) =>
+        !/video.?to.?video|v2v/i.test(ep) &&
+        endpointHasImageInput(def) &&
+        endpointHasPromptInput(def)
+    );
+    if (withImageAndPrompt) return { endpoint: withImageAndPrompt[0], def: withImageAndPrompt[1] };
+
     // Next prefer any video endpoint that accepts an Image component
-    const withImage = videoEndpoints.find(([, def]) => endpointHasImageInput(def));
+    const withImage = videoEndpoints.find(
+      ([ep, def]) => !/video.?to.?video|v2v/i.test(ep) && endpointHasImageInput(def)
+    );
     if (withImage) return { endpoint: withImage[0], def: withImage[1] };
   } else {
     // Prefer explicit text-to-video endpoint
@@ -285,7 +302,7 @@ function selectEndpointFromSchema(
     // Prefer video endpoint with prompt that doesn't require an Image component
     const t2vGeneric = videoEndpoints.find(
       ([ep, def]) =>
-        !/video.?to.?video|v2v|handle_/i.test(ep) &&
+        !/video.?to.?video|v2v/i.test(ep) &&
         endpointHasPromptInput(def) &&
         !endpointHasImageInput(def)
     );
@@ -294,7 +311,7 @@ function selectEndpointFromSchema(
 
   // Last resort: any generate/predict video endpoint
   const fallback = videoEndpoints.find(
-    ([ep, def]) => !/video.?to.?video|v2v|handle_/i.test(ep) && endpointHasPromptInput(def)
+    ([ep, def]) => !/video.?to.?video|v2v/i.test(ep) && endpointHasPromptInput(def)
   );
   if (fallback) return { endpoint: fallback[0], def: fallback[1] };
 

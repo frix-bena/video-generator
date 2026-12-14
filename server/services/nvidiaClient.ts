@@ -88,7 +88,7 @@ export class VideoDiffusionUnavailableError extends Error {
 
   constructor(attempts: string[], keyframeUrl?: string) {
     super(
-      'Real video motion requires an active video diffusion backend (add FAL_KEY, REPLICATE_API_TOKEN, or local COMFYUI_URL in .env, or enable Storyboard Preview Mode).'
+      'Real video motion requires an active video diffusion backend (connect COMFYUI_URL, HF_TOKEN, FAL_KEY, or REPLICATE_API_TOKEN in "Backends & Keys", or enable Storyboard Preview Mode).'
     );
     this.name = 'VideoDiffusionUnavailableError';
     this.attempts = attempts;
@@ -1111,8 +1111,11 @@ async function tryComfyUIVideo(options: {
       };
       decodedImagesRef = ['8', 0];
     } else {
-      // Wan 2.1 native ComfyUI workflow (T2V or I2V)
-      const isI2vWorkflow = Boolean(uploadedImageName && objectInfo['WanImageToVideo']);
+      // Wan 2.1 native ComfyUI workflow (T2V or I2V when an I2V UNET is available)
+      const hasI2vUnet =
+        Array.isArray(unetList) &&
+        unetList.some((m) => typeof m === 'string' && /i2v/i.test(m));
+      const isI2vWorkflow = Boolean(uploadedImageName && objectInfo['WanImageToVideo'] && hasI2vUnet);
       const unetName = firstMatchingModel(
         unetList,
         isI2vWorkflow

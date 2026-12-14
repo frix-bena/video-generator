@@ -57,7 +57,11 @@ export const VideoEngineBanner: React.FC<{
   const store = useStudioStore();
   const vd = store.providers?.videoDiffusion;
   const hasRealBackend = vd?.hasRealVideoBackend ?? false;
+  const isQuotaError =
+    lastJob?.metadata?.errorCode === 'HF_ZEROGPU_QUOTA_EXCEEDED' ||
+    Boolean(errorText && errorText.toLowerCase().includes('zerogpu'));
   const isBackendError =
+    isQuotaError ||
     lastJob?.metadata?.errorCode === 'NO_VIDEO_DIFFUSION_BACKEND' ||
     Boolean(errorText && errorText.includes('active video diffusion backend'));
   const isStoryboardRender = isStoryboardBadge(lastJob?.renderBackend);
@@ -80,12 +84,25 @@ export const VideoEngineBanner: React.FC<{
           <div style={{ fontWeight: 700, color: '#FDE6C4' }}>
             {isStoryboardRender
               ? 'Storyboard / Ken Burns Preview Mode Active (Static Keyframe Motion)'
+              : isQuotaError
+              ? 'Hugging Face ZeroGPU Free Quota Reached'
               : 'Real Video Diffusion Backend Not Active'}
           </div>
           <div>
-            Real video motion requires an active video diffusion backend (add{' '}
-            <code>FAL_KEY</code>, <code>REPLICATE_API_TOKEN</code>, or local{' '}
-            <code>COMFYUI_URL</code> in <code>.env</code>, or enable Storyboard Preview Mode).
+            {isQuotaError ? (
+              <>
+                Add a free <code>HF_TOKEN</code> or paste a free Google Colab T4{' '}
+                <code>COMFYUI_URL</code> in <strong>Backends &amp; Keys</strong> (live, no restart
+                required).
+              </>
+            ) : (
+              <>
+                Real video motion requires an active video diffusion backend (connect{' '}
+                <code>COMFYUI_URL</code>, <code>HF_TOKEN</code>, <code>FAL_KEY</code>, or{' '}
+                <code>REPLICATE_API_TOKEN</code> in <strong>Backends &amp; Keys</strong>, or enable
+                Storyboard Preview Mode).
+              </>
+            )}
           </div>
 
           {vd && (

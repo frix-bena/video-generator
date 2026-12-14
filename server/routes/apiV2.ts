@@ -196,7 +196,13 @@ function sendJobResponse(req: Request, res: Response, job: StudioJob): void {
     const errMsg = job.error || 'Studio render pipeline failed';
     const errorCode =
       typeof job.metadata?.errorCode === 'string' ? job.metadata.errorCode : undefined;
-    res.status(errorCode === 'NO_VIDEO_DIFFUSION_BACKEND' ? 503 : 500).json({
+    const statusCode =
+      errorCode === 'HF_ZEROGPU_QUOTA_EXCEEDED'
+        ? 429
+        : errorCode === 'NO_VIDEO_DIFFUSION_BACKEND'
+        ? 503
+        : 500;
+    res.status(statusCode).json({
       ...job,
       jobId: job.id,
       error: errMsg,
