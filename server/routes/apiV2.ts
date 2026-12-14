@@ -35,7 +35,7 @@ import {
   planDirectorShots,
   sanitizePrompt,
 } from '../services/nvidiaClient.ts';
-import { type MediaAsset, jobManager } from '../services/jobManager.ts';
+import { type MediaAsset, type StudioJob, jobManager } from '../services/jobManager.ts';
 import { type WorldActionKey, worldR2Engine } from '../services/worldR2Engine.ts';
 import { VIBEMV_STYLES, generateVibeMusicVideo } from '../services/vibeMvEngine.ts';
 import { generateCatalogAdsBatch, remakeReferenceAdVideo } from '../services/growthEngine.ts';
@@ -102,9 +102,94 @@ function shouldWait(req: Request): boolean {
   return !parseBool(asyncParam, false);
 }
 
+function formatErrorPayload(err: unknown): { error: string; details: string } {
+  const message = err instanceof Error ? err.message : String(err || 'Internal server error');
+  const details =
+    err instanceof Error && err.stack
+      ? err.stack.split('\n').slice(0, 4).join(' | ')
+      : message;
+  return { error: message, details };
+}
+
+function safeHandler(
+  fn: (req: Request, res: Response) => Promise<void> | void
+): express.RequestHandler {
+  return async (req: Request, res: Response) => {
+    try {
+      await fn(req, res);
+    } catch (err: unknown) {
+      const payload = formatErrorPayload(err);
+      console.error(`[API v2] Unhandled route error on ${req.method} ${req.originalUrl}:`, err);
+      if (!res.headersSent) {
+        res.status(500).json(payload);
+      }
+    }
+  };
+}
+
+function sendJobResponse(req: Request, res: Response, job: StudioJob): void {
+  if (job.status === 'failed') {
+    const errMsg = job.error || 'Studio render pipeline failed';
+    res.status(500).json({
+      ...job,
+      jobId: job.id,
+      error: errMsg,
+      details: errMsg,
+    });
+    return;
+  }
+  const statusCode = shouldWait(req) ? 200 : 202;
+  res.status(statusCode).json({
+    ...job,
+    jobId: job.id,
+  });
+}
+
 export function createApiV2Router(): express.Router {
   const router = express.Router();
   const upload = buildMulter();
+
+  const post = (
+    routePath: string,
+    ...handlers: Array<express.RequestHandler | ((req: Request, res: Response) => Promise<void> | void)>
+  ) => {
+    const wrapped: express.RequestHandler[] = handlers.map((h) => {
+      if (h.length >= 3) {
+        return (req: Request, res: Response, next: express.NextFunction) => {
+          try {
+            const ret = (h as express.RequestHandler)(req, res, (err?: unknown) => {
+              if (err) {
+                const payload = formatErrorPayload(err);
+                const status =
+                  (err as { code?: string })?.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+                console.error(`[API v2] Middleware error on ${req.method} ${req.originalUrl}:`, err);
+                if (!res.headersSent) {
+                  res.status(status).json(payload);
+                }
+                return;
+              }
+              next();
+            });
+            if (ret && typeof (ret as unknown as Promise<unknown>).catch === 'function') {
+              (ret as unknown as Promise<unknown>).catch((err: unknown) => {
+                console.error(`[API v2] Async middleware error on ${req.method} ${req.originalUrl}:`, err);
+                if (!res.headersSent) {
+                  res.status(500).json(formatErrorPayload(err));
+                }
+              });
+            }
+          } catch (err: unknown) {
+            console.error(`[API v2] Sync middleware error on ${req.method} ${req.originalUrl}:`, err);
+            if (!res.headersSent) {
+              res.status(500).json(formatErrorPayload(err));
+            }
+          }
+        };
+      }
+      return safeHandler(h as (req: Request, res: Response) => Promise<void> | void);
+    });
+    router.post(routePath, ...wrapped);
+  };
 
   // =========================================================================
   // HEALTH, PROVIDERS, TEMPLATES, SPEAKERS, UPLOAD, JOBS
@@ -140,7 +225,7 @@ export function createApiV2Router(): express.Router {
     res.json({ styles: VIBEMV_STYLES });
   });
 
-  router.post('/upload', upload.any(), (req: Request, res: Response) => {
+  post('/upload', upload.any(), (req: Request, res: Response) => {
     const files = getUploadedFiles(req);
     if (files.length === 0) {
       res.status(400).json({ error: 'No files uploaded' });
@@ -178,7 +263,7 @@ export function createApiV2Router(): express.Router {
   // =========================================================================
   // 1. TEXT-TO-VIDEO (Single-Shot, Multi-Shot, C1 Storyboard-to-Video, Batch)
   // =========================================================================
-  router.post('/video/text', upload.any(), async (req: Request, res: Response) => {
+  post('/video/text', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
     const prompt = String(body.prompt || '').trim();
     if (!prompt) {
@@ -330,13 +415,13 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
   // =========================================================================
   // 2. IMAGE-TO-VIDEO
   // =========================================================================
-  router.post('/video/image', upload.any(), async (req: Request, res: Response) => {
+  post('/video/image', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
     const imgFile = findUploadedFile(req, ['image', 'file', 'startImage']);
     const imageInput = imgFile?.path || (body.image ? String(body.image) : '');
@@ -352,7 +437,7 @@ export function createApiV2Router(): express.Router {
     const durationSec = Math.max(1, Math.min(15, Number(body.durationSec ?? body.duration) || 5));
     const camera = (body.camera as CameraMovement) || 'slow-push-in';
     const motionStrength = Math.max(0.1, Math.min(1.5, Number(body.motionStrength) || 0.7));
-    const nativeAudio = parseBool(body.nativeAudio, true);
+    const nativeAudio = parseBool(body.nativeAudio ?? body.audio, true);
     const vfx = body.vfx ? String(body.vfx) : undefined;
 
     const job = jobManager.createJob({
@@ -409,13 +494,13 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
   // =========================================================================
   // 3. FIRST & LAST FRAME TO VIDEO
   // =========================================================================
-  router.post('/video/first-last', upload.any(), async (req: Request, res: Response) => {
+  post('/video/first-last', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
     const firstFile = findUploadedFile(req, ['firstFrame', 'startFrame']);
     const lastFile = findUploadedFile(req, ['lastFrame', 'endFrame']);
@@ -431,7 +516,7 @@ export function createApiV2Router(): express.Router {
     const aspectRatio = String(body.aspectRatio || '16:9');
     const resolution = String(body.resolution || '1080p');
     const durationSec = Math.max(2, Math.min(15, Number(body.durationSec ?? body.duration) || 6));
-    const nativeAudio = parseBool(body.nativeAudio, true);
+    const nativeAudio = parseBool(body.nativeAudio ?? body.audio, true);
 
     const job = jobManager.createJob({
       kind: 'video-first-last',
@@ -534,13 +619,13 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
   // =========================================================================
   // 4. REFERENCE-TO-VIDEO / FUSION (up to 10 ref images + up to 2 ref videos)
   // =========================================================================
-  router.post('/video/fusion', upload.any(), async (req: Request, res: Response) => {
+  post('/video/fusion', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
     const prompt = String(body.prompt || '').trim();
     if (!prompt) {
@@ -557,7 +642,7 @@ export function createApiV2Router(): express.Router {
     const resolution = String(body.resolution || '1080p');
     const durationSec = Math.max(1, Math.min(15, Number(body.durationSec ?? body.duration) || 6));
     const camera = (body.camera as CameraMovement) || 'slow-push-in';
-    const nativeAudio = parseBool(body.nativeAudio, true);
+    const nativeAudio = parseBool(body.nativeAudio ?? body.audio, true);
     const model = String(body.model || 'cinegen-v6');
 
     const job = jobManager.createJob({
@@ -669,13 +754,13 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
   // =========================================================================
   // 5. MULTI-TRANSITION VIDEO (2 to 8 ordered keyframes/clips)
   // =========================================================================
-  router.post('/video/transition', upload.any(), async (req: Request, res: Response) => {
+  post('/video/transition', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
     const segments = parseJsonField<
       Array<{
@@ -694,7 +779,7 @@ export function createApiV2Router(): express.Router {
 
     const aspectRatio = String(body.aspectRatio || '16:9');
     const resolution = String(body.resolution || '1080p');
-    const nativeAudio = parseBool(body.nativeAudio, true);
+    const nativeAudio = parseBool(body.nativeAudio ?? body.audio, true);
 
     const job = jobManager.createJob({
       kind: 'video-transition',
@@ -778,13 +863,13 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
   // =========================================================================
   // 6. ENDLESS VIDEO EXTENSION
   // =========================================================================
-  router.post('/video/extend', upload.any(), async (req: Request, res: Response) => {
+  post('/video/extend', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
     const vidFile = findUploadedFile(req, ['video', 'file']);
     const videoInput = vidFile?.path || String(body.video || body.videoUrl || '');
@@ -863,13 +948,13 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
   // =========================================================================
   // 7. VIDEO EXPAND / OUTPAINT TO ANY ASPECT RATIO
   // =========================================================================
-  router.post('/video/expand', upload.any(), async (req: Request, res: Response) => {
+  post('/video/expand', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
     const vidFile = findUploadedFile(req, ['video', 'file']);
     const videoInput = vidFile?.path || String(body.video || body.videoUrl || '');
@@ -934,13 +1019,13 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
   // =========================================================================
   // 8. MODIFY VIDEO & SELECTIVE MASKING (INPAINT)
   // =========================================================================
-  router.post('/video/modify', upload.any(), async (req: Request, res: Response) => {
+  post('/video/modify', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
     const vidFile = findUploadedFile(req, ['video', 'file']);
     const maskFile = findUploadedFile(req, ['mask', 'maskImage']);
@@ -1044,13 +1129,13 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
   // =========================================================================
   // 9. SUBJECT REPLACEMENT (SWAP)
   // =========================================================================
-  router.post('/video/swap', upload.any(), async (req: Request, res: Response) => {
+  post('/video/swap', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
     const vidFile = findUploadedFile(req, ['video', 'file']);
     const subjFile = findUploadedFile(req, ['subject', 'subjectImage']);
@@ -1156,13 +1241,13 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
   // =========================================================================
   // 10. MOTION CONTROL / MIMIC
   // =========================================================================
-  router.post('/video/mimic', upload.any(), async (req: Request, res: Response) => {
+  post('/video/mimic', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
     const motionFile = findUploadedFile(req, ['motionVideo', 'referenceVideo', 'video']);
     const charFile = findUploadedFile(req, ['characterImage', 'image']);
@@ -1256,13 +1341,13 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
   // =========================================================================
   // 11. VIDEO RESTYLE (8 styles)
   // =========================================================================
-  router.post('/video/restyle', upload.any(), async (req: Request, res: Response) => {
+  post('/video/restyle', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
     const vidFile = findUploadedFile(req, ['video', 'file']);
     const videoInput = vidFile?.path || String(body.video || body.videoUrl || '');
@@ -1310,13 +1395,13 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
   // =========================================================================
   // 12. VIDEO UPSCALE (1080p & 4K Ultra HD)
   // =========================================================================
-  router.post('/video/upscale', upload.any(), async (req: Request, res: Response) => {
+  post('/video/upscale', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
     const vidFile = findUploadedFile(req, ['video', 'file']);
     const videoInput = vidFile?.path || String(body.video || body.videoUrl || '');
@@ -1372,13 +1457,13 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
   // =========================================================================
   // 13. VIDEO TEMPLATES & COMMERCIAL MINI-APPS
   // =========================================================================
-  router.post('/video/template', upload.any(), async (req: Request, res: Response) => {
+  post('/video/template', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
     const templateId = String(body.templateId || '');
     const template = VIDEO_TEMPLATES.find((t) => t.id === templateId);
@@ -1459,7 +1544,7 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
   // =========================================================================
@@ -1469,7 +1554,7 @@ export function createApiV2Router(): express.Router {
     res.json({ sessions: worldR2Engine.listSessions() });
   });
 
-  router.post('/world/r2/start', upload.any(), async (req: Request, res: Response) => {
+  post('/world/r2/start', upload.any(), async (req: Request, res: Response) => {
     try {
       const body = req.body || {};
       const prompt = String(body.prompt || '').trim();
@@ -1490,11 +1575,11 @@ export function createApiV2Router(): express.Router {
       });
       res.json(session);
     } catch (err: unknown) {
-      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json(formatErrorPayload(err));
     }
   });
 
-  router.post('/world/r2/:sessionId/step', async (req: Request, res: Response) => {
+  post('/world/r2/:sessionId/step', async (req: Request, res: Response) => {
     try {
       const body = req.body || {};
       const result = await worldR2Engine.stepSession({
@@ -1505,11 +1590,11 @@ export function createApiV2Router(): express.Router {
       });
       res.json(result);
     } catch (err: unknown) {
-      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json(formatErrorPayload(err));
     }
   });
 
-  router.post('/world/r2/:sessionId/export', async (req: Request, res: Response) => {
+  post('/world/r2/:sessionId/export', async (req: Request, res: Response) => {
     const sessionId = String(req.params.sessionId);
     const resolution = req.body?.resolution ? String(req.body.resolution) : undefined;
     const job = jobManager.createJob({
@@ -1545,13 +1630,13 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
   // =========================================================================
   // 15. AUDIO: LIP-SYNC & TALKING AVATARS, SFX GENERATOR, VIBEMV
   // =========================================================================
-  router.post('/audio/lipsync', upload.any(), async (req: Request, res: Response) => {
+  post('/audio/lipsync', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
     const avatarFile = findUploadedFile(req, ['avatar', 'image', 'video', 'media']);
     const audioFile = findUploadedFile(req, ['audio', 'voice']);
@@ -1638,10 +1723,10 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
-  router.post('/audio/sfx', upload.any(), async (req: Request, res: Response) => {
+  post('/audio/sfx', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
     const vidFile = findUploadedFile(req, ['video', 'file']);
     const videoInput = vidFile?.path || (body.video || body.videoUrl ? String(body.video || body.videoUrl) : undefined);
@@ -1725,10 +1810,10 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
-  router.post('/mv/vibemv', upload.any(), async (req: Request, res: Response) => {
+  post('/mv/vibemv', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
     const audioFile = findUploadedFile(req, ['audio', 'song']);
     const charFile = findUploadedFile(req, ['character', 'characterImage', 'image']);
@@ -1804,13 +1889,13 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
   // =========================================================================
   // 16. AI IMAGE CREATION & EDIT SUITE
   // =========================================================================
-  router.post('/image/generate', async (req: Request, res: Response) => {
+  post('/image/generate', async (req: Request, res: Response) => {
     const body = req.body || {};
     const rawPrompt = String(body.prompt || '').trim();
     if (!rawPrompt) {
@@ -1874,10 +1959,10 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
-  router.post('/image/edit', upload.any(), async (req: Request, res: Response) => {
+  post('/image/edit', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
     const imgFile = findUploadedFile(req, ['image', 'file']);
     const maskFile = findUploadedFile(req, ['mask', 'maskImage']);
@@ -2041,13 +2126,13 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
   // =========================================================================
   // 17. CINEGEN CANVAS DAG EXECUTOR
   // =========================================================================
-  router.post('/canvas/execute', async (req: Request, res: Response) => {
+  post('/canvas/execute', async (req: Request, res: Response) => {
     const body = req.body || {};
     const nodes = parseJsonField<CanvasNode[]>(body.nodes, []);
     const edges = parseJsonField<CanvasEdge[]>(body.edges, []);
@@ -2112,13 +2197,13 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
   // =========================================================================
   // 18. GROWTH STUDIO (CATALOG ADS + META FEED + VIDEO REMAKE AGENT)
   // =========================================================================
-  router.post('/growth/catalog-ads', upload.any(), async (req: Request, res: Response) => {
+  post('/growth/catalog-ads', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
     const prodFile = findUploadedFile(req, ['productImage', 'image', 'file']);
     const productImage = prodFile?.path || (body.productImage ? String(body.productImage) : undefined);
@@ -2201,10 +2286,10 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
-  router.post('/growth/remake', upload.any(), async (req: Request, res: Response) => {
+  post('/growth/remake', upload.any(), async (req: Request, res: Response) => {
     const body = req.body || {};
     const refVidFile = findUploadedFile(req, ['referenceVideo', 'video']);
     const prodFile = findUploadedFile(req, ['productImage', 'image']);
@@ -2260,13 +2345,13 @@ export function createApiV2Router(): express.Router {
       shouldWait(req)
     );
 
-    res.status(finalJob.status === 'failed' ? 500 : 200).json(finalJob);
+    sendJobResponse(req, res, finalJob);
   });
 
   // =========================================================================
   // 19. CONVERSATIONAL CO-DIRECTOR AGENT
   // =========================================================================
-  router.post('/agent/chat', upload.any(), async (req: Request, res: Response) => {
+  post('/agent/chat', upload.any(), async (req: Request, res: Response) => {
     try {
       const body = req.body || {};
       let messages = parseJsonField<Array<{ role: 'user' | 'assistant'; content: string }>>(
@@ -2315,7 +2400,7 @@ export function createApiV2Router(): express.Router {
 
       res.json(result);
     } catch (err: unknown) {
-      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json(formatErrorPayload(err));
     }
   });
 

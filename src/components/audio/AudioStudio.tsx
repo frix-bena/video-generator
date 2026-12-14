@@ -8,6 +8,7 @@ import {
   useStudioStore,
 } from '../../state/studioStore.ts';
 import { MediaCard } from '../layout/MediaCard.tsx';
+import { safeFetchJson } from '../../utils/safeFetchJson.ts';
 
 type AudioTab = 'lipsync' | 'sfx' | 'vibemv';
 
@@ -63,16 +64,14 @@ export const AudioStudio: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    fetch('/api/v2/audio/speakers')
-      .then((r) => r.json())
-      .then((d: { speakers?: SpeakerItem[] }) => {
+    safeFetchJson<{ speakers?: SpeakerItem[] }>('/api/v2/audio/speakers')
+      .then((d) => {
         if (d.speakers) setSpeakers(d.speakers);
       })
       .catch(() => {});
 
-    fetch('/api/v2/mv/styles')
-      .then((r) => r.json())
-      .then((d: { styles?: VibeStyleItem[] }) => {
+    safeFetchJson<{ styles?: VibeStyleItem[] }>('/api/v2/mv/styles')
+      .then((d) => {
         if (d.styles) setVibeStyles(d.styles);
       })
       .catch(() => {});

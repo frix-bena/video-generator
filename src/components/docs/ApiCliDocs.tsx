@@ -77,10 +77,16 @@ export const ApiCliDocs: React.FC = () => {
         body: selected.method === 'POST' ? bodyText : undefined,
       });
       const text = await resp.text();
-      try {
-        setResponseText(`HTTP ${resp.status}\n${JSON.stringify(JSON.parse(text), null, 2)}`);
-      } catch {
-        setResponseText(`HTTP ${resp.status}\n${text}`);
+      if (!text.trim()) {
+        setResponseText(
+          `HTTP ${resp.status}\nServer returned an empty response (HTTP ${resp.status}). Check that the backend server on port 3001 is running.`
+        );
+      } else {
+        try {
+          setResponseText(`HTTP ${resp.status}\n${JSON.stringify(JSON.parse(text), null, 2)}`);
+        } catch {
+          setResponseText(`HTTP ${resp.status}\n${text}`);
+        }
       }
     } catch (err) {
       setResponseText(`Error: ${err instanceof Error ? err.message : String(err)}`);

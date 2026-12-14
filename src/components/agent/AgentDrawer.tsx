@@ -8,6 +8,7 @@ import {
   uploadLocalFile,
   useStudioStore,
 } from '../../state/studioStore.ts';
+import { safeFetchJson } from '../../utils/safeFetchJson.ts';
 
 interface RenderAction {
   label: string;
@@ -73,7 +74,10 @@ export const AgentDrawer: React.FC = () => {
     setLoading(true);
 
     try {
-      const resp = await fetch('/api/v2/agent/chat', {
+      const data = await safeFetchJson<{
+        reply?: string;
+        renderActions?: RenderAction[];
+      }>('/api/v2/agent/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -82,12 +86,6 @@ export const AgentDrawer: React.FC = () => {
           projectMemory: formatProjectMemoryString(store.projectMemory),
         }),
       });
-      const data = (await resp.json()) as {
-        reply?: string;
-        renderActions?: RenderAction[];
-        error?: string;
-      };
-      if (!resp.ok) throw new Error(data.error || 'Agent request failed');
 
       setMessages((prev) => [
         ...prev,

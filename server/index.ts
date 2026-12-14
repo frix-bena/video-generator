@@ -6,6 +6,15 @@ import { getEnv, getProviderHealth } from './config/env.ts';
 import { createApiV2Router } from './routes/apiV2.ts';
 
 const env = getEnv();
+
+process.on('unhandledRejection', (reason, promise) => {
+  console.error(`[${env.appName}] Unhandled Promise Rejection:`, reason, promise);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error(`[${env.appName}] Uncaught Exception (keeping process alive):`, err);
+});
+
 const app = express();
 
 app.use(cors());
@@ -14,7 +23,14 @@ app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
 // Static /outputs with explicit HTTP Range support for smooth HTML5 video scrubbing
 app.use('/outputs', (req, res, next) => {
-  const safePath = path.normalize(decodeURIComponent(req.path)).replace(/^(\.\.[/\\])+/, '');
+  let safePath: string;
+  try {
+    safePath = path.normalize(decodeURIComponent(req.path)).replace(/^(\.\.[/\\])+/, '');
+  } catch {
+    res.status(400).json({ error: 'Invalid output path encoding' });
+    return;
+  }
+
   const fullPath = path.resolve(env.outputDir, safePath.replace(/^[/\\]+/, ''));
 
   if (!fullPath.startsWith(env.outputDir) || !fs.existsSync(fullPath)) {
@@ -49,6 +65,18 @@ app.use('/outputs', (req, res, next) => {
   res.setHeader('Content-Type', contentType);
   res.setHeader('Cache-Control', 'public, max-age=3600');
 
+  const pipeStream = (stream: fs.ReadStream) => {
+    stream.on('error', (streamErr) => {
+      console.error(`[${env.appName}] Failed streaming output ${fullPath}:`, streamErr);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Failed to stream media file', details: streamErr.message });
+      } else {
+        res.end();
+      }
+    });
+    stream.pipe(res);
+  };
+
   if (range) {
     const match = /bytes=(\d+)-(\d*)/.exec(range);
     if (match) {
@@ -61,17 +89,25 @@ app.use('/outputs', (req, res, next) => {
       res.status(206);
       res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
       res.setHeader('Content-Length', String(end - start + 1));
-      fs.createReadStream(fullPath, { start, end }).pipe(res);
+      pipeStream(fs.createReadStream(fullPath, { start, end }));
       return;
     }
   }
 
   res.setHeader('Content-Length', String(stat.size));
-  fs.createReadStream(fullPath).pipe(res);
+  pipeStream(fs.createReadStream(fullPath));
 });
 
 // Mount complete unrestricted v2 REST API
 app.use('/api/v2', createApiV2Router());
+
+// JSON 404 fallback for unmatched /api routes so clients never receive HTML or empty bodies
+app.use('/api', (req, res) => {
+  res.status(404).json({
+    error: `API route not found: ${req.method} ${req.originalUrl}`,
+    details: 'Verify the endpoint path under /api/v2.',
+  });
+});
 
 // Convenience root health check
 app.get('/health', (_req, res) => {
@@ -96,7 +132,38 @@ if (fs.existsSync(distDir)) {
   });
 }
 
-app.listen(env.port, () => {
+// Final Express error-handling middleware: always return clean JSON instead of HTML or dropped sockets
+app.use(
+  (
+    err: unknown,
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    console.error(`[${env.appName}] Express error on ${req.method} ${req.originalUrl}:`, err);
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+
+    const errObj = err as { status?: number; statusCode?: number; type?: string; code?: string; message?: string; stack?: string };
+    let status = 500;
+    if (typeof errObj?.status === 'number') status = errObj.status;
+    else if (typeof errObj?.statusCode === 'number') status = errObj.statusCode;
+    else if (errObj?.type === 'entity.too.large' || errObj?.code === 'LIMIT_FILE_SIZE') status = 413;
+    else if (errObj?.type === 'entity.parse.failed') status = 400;
+
+    const message = err instanceof Error ? err.message : String(err || 'Internal server error');
+    const details =
+      err instanceof Error && err.stack
+        ? err.stack.split('\n').slice(0, 4).join(' | ')
+        : message;
+
+    res.status(status).json({ error: message, details });
+  }
+);
+
+const server = app.listen(env.port, () => {
   const health = getProviderHealth();
   console.log(`[${health.appName}] Server online at http://localhost:${env.port}`);
   console.log(`[${health.appName}] API v2 Base: http://localhost:${env.port}/api/v2`);
@@ -108,3 +175,8 @@ app.listen(env.port, () => {
     `[${health.appName}] Engines: ffmpeg=${health.engines.ffmpeg.available} | ffprobe=${health.engines.ffprobe.available} | tts=${health.engines.ttsBackend}`
   );
 });
+
+// Allow long 1080p/4K renders and SSE streams without premature HTTP socket termination
+server.requestTimeout = 600_000;
+server.headersTimeout = 605_000;
+server.keepAliveTimeout = 65_000;

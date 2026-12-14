@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { safeFetchJson } from '../utils/safeFetchJson.ts';
 
 export type WorkspaceTab =
   | 'video'
@@ -221,14 +222,11 @@ export function clearTransfer() {
 
 export async function refreshProviders(): Promise<void> {
   try {
-    const resp = await fetch('/api/v2/providers');
-    if (resp.ok) {
-      const data = (await resp.json()) as ProviderHealthClient;
-      if (data.appName) {
-        document.title = data.appName;
-      }
-      setState({ providers: data, appName: data.appName || 'Cinegen Studio' });
+    const data = await safeFetchJson<ProviderHealthClient>('/api/v2/providers');
+    if (data.appName) {
+      document.title = data.appName;
     }
+    setState({ providers: data, appName: data.appName || 'Cinegen Studio' });
   } catch {
     // Server might be starting up
   }
@@ -236,11 +234,8 @@ export async function refreshProviders(): Promise<void> {
 
 export async function refreshJobs(): Promise<void> {
   try {
-    const resp = await fetch('/api/v2/jobs?limit=80');
-    if (resp.ok) {
-      const data = (await resp.json()) as { jobs: StudioJob[] };
-      setState({ jobs: data.jobs || [] });
-    }
+    const data = await safeFetchJson<{ jobs: StudioJob[] }>('/api/v2/jobs?limit=80');
+    setState({ jobs: data.jobs || [] });
   } catch {
     // Ignore transient network errors
   }
@@ -260,29 +255,31 @@ export async function submitStudioJob(
   const sep = endpoint.includes('?') ? '&' : '?';
   const asyncUrl = `${endpoint}${sep}async=true`;
 
-  const resp = await fetch(asyncUrl, {
+  const data = await safeFetchJson<StudioJob & { jobId?: string; error?: string }>(asyncUrl, {
     method: 'POST',
     headers: isForm ? undefined : { 'Content-Type': 'application/json' },
     body: isForm ? body : JSON.stringify(body),
   });
 
-  const data = (await resp.json()) as StudioJob & { error?: string };
-  if (!resp.ok) {
-    throw new Error(data.error || `Request failed (${resp.status})`);
+  const jobId = data.id || data.jobId;
+  if (!jobId) {
+    throw new Error('Server response missing job identifier.');
+  }
+  const normalizedJob: StudioJob = { ...data, id: jobId };
+
+  upsertJob(normalizedJob);
+  onProgress?.(normalizedJob);
+
+  if (normalizedJob.status === 'completed' || normalizedJob.status === 'failed') {
+    if (normalizedJob.status === 'failed') throw new Error(normalizedJob.error || 'Job failed');
+    return normalizedJob;
   }
 
-  upsertJob(data);
-  onProgress?.(data);
-
-  if (data.status === 'completed' || data.status === 'failed') {
-    if (data.status === 'failed') throw new Error(data.error || 'Job failed');
-    return data;
-  }
-
-  // Stream live SSE progress until job completes
+  // Stream live SSE progress until job completes, with resilient polling fallback
   return await new Promise<StudioJob>((resolve, reject) => {
-    const es = new EventSource(`/api/v2/jobs/${data.id}/stream`);
+    const es = new EventSource(`/api/v2/jobs/${jobId}/stream`);
     let finished = false;
+    let polling = false;
 
     const handleJobUpdate = (raw: string) => {
       try {
@@ -303,30 +300,46 @@ export async function submitStudioJob(
       }
     };
 
-    es.addEventListener('progress', (ev) => handleJobUpdate((ev as MessageEvent).data));
-    es.addEventListener('done', (ev) => handleJobUpdate((ev as MessageEvent).data));
-    es.onerror = async () => {
-      es.close();
-      if (finished) return;
-      // Fallback poll once in case SSE closed right at completion
-      try {
-        const pollResp = await fetch(`/api/v2/jobs/${data.id}`);
-        if (pollResp.ok) {
-          const finalJob = (await pollResp.json()) as StudioJob;
-          upsertJob(finalJob);
-          if (finalJob.status === 'completed') {
-            resolve(finalJob);
+    const pollUntilDone = async () => {
+      if (polling || finished) return;
+      polling = true;
+      let consecutiveErrors = 0;
+
+      while (!finished) {
+        try {
+          const latest = await safeFetchJson<StudioJob>(`/api/v2/jobs/${jobId}`);
+          consecutiveErrors = 0;
+          upsertJob(latest);
+          onProgress?.(latest);
+          if (latest.status === 'completed') {
+            finished = true;
+            resolve(latest);
             return;
           }
-          if (finalJob.status === 'failed') {
-            reject(new Error(finalJob.error || 'Studio job failed'));
+          if (latest.status === 'failed') {
+            finished = true;
+            reject(new Error(latest.error || 'Studio job failed'));
+            return;
+          }
+        } catch (err: unknown) {
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 5) {
+            finished = true;
+            reject(err instanceof Error ? err : new Error('Lost connection to live job progress stream'));
             return;
           }
         }
-      } catch {
-        // Ignore
+        await new Promise((r) => setTimeout(r, 1500));
       }
-      reject(new Error('Lost connection to live job progress stream'));
+    };
+
+    es.addEventListener('progress', (ev) => handleJobUpdate((ev as MessageEvent).data));
+    es.addEventListener('done', (ev) => handleJobUpdate((ev as MessageEvent).data));
+    es.onerror = () => {
+      es.close();
+      if (!finished) {
+        void pollUntilDone();
+      }
     };
   });
 }
@@ -334,12 +347,11 @@ export async function submitStudioJob(
 export async function uploadLocalFile(file: File): Promise<{ url: string; filePath: string; mimeType: string }> {
   const form = new FormData();
   form.append('file', file);
-  const resp = await fetch('/api/v2/upload', { method: 'POST', body: form });
-  const data = (await resp.json()) as {
+  const data = await safeFetchJson<{
     primary?: { url: string; filePath: string; mimeType: string };
     error?: string;
-  };
-  if (!resp.ok || !data.primary) {
+  }>('/api/v2/upload', { method: 'POST', body: form });
+  if (!data.primary) {
     throw new Error(data.error || 'Upload failed');
   }
   return data.primary;

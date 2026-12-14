@@ -495,23 +495,24 @@ export async function generateProceduralSfx(
   const out = outputPath
     ? { filePath: outputPath, url: filePathToOutputUrl(outputPath) }
     : makeOutputPath('sfx', 'wav');
-  const d = Math.max(1, Math.min(180, durationSec));
+  const d = Math.max(1, Math.min(180, Number(durationSec) || 5));
+  const dStr = d.toFixed(2);
   const lower = cuePrompt.toLowerCase();
 
   let filterExpr = '';
   if (lower.includes('rain') || lower.includes('storm') || lower.includes('water') || lower.includes('ocean')) {
-    filterExpr = `anoisesrc=color=pink:amplitude=0.22:d=${d},highpass=f=600,lowpass=f=5200,tremolo=f=0.4:d=0.35,afade=t=in:st=0:d=0.5,afade=t=out:st=${Math.max(0, d - 0.6).toFixed(2)}:d=0.6`;
+    filterExpr = `anoisesrc=color=pink:amplitude=0.22:d=${dStr},highpass=f=600,lowpass=f=5200,tremolo=f=0.4:d=0.35,afade=t=in:st=0:d=0.5,afade=t=out:st=${Math.max(0, d - 0.6).toFixed(2)}:d=0.6`;
   } else if (lower.includes('wind') || lower.includes('desert') || lower.includes('mountain') || lower.includes('snow')) {
-    filterExpr = `anoisesrc=color=brown:amplitude=0.32:d=${d},bandpass=f=320:width_type=q:w=1.8,tremolo=f=0.25:d=0.55,afade=t=in:st=0:d=0.6,afade=t=out:st=${Math.max(0, d - 0.6).toFixed(2)}:d=0.6`;
+    filterExpr = `anoisesrc=color=brown:amplitude=0.32:d=${dStr},bandpass=f=320:width_type=q:w=1.8,tremolo=f=0.25:d=0.55,afade=t=in:st=0:d=0.6,afade=t=out:st=${Math.max(0, d - 0.6).toFixed(2)}:d=0.6`;
   } else if (lower.includes('thunder') || lower.includes('explosion') || lower.includes('boom') || lower.includes('impact')) {
-    filterExpr = `anoisesrc=color=brown:amplitude=0.55:d=${d},lowpass=f=180,aecho=0.8:0.88:120:0.45,afade=t=in:st=0:d=0.1,afade=t=out:st=${Math.max(0, d - 1.2).toFixed(2)}:d=1.2`;
+    filterExpr = `anoisesrc=color=brown:amplitude=0.55:d=${dStr},lowpass=f=180,aecho=0.8:0.88:120:0.45,afade=t=in:st=0:d=0.1,afade=t=out:st=${Math.max(0, d - 1.2).toFixed(2)}:d=1.2`;
   } else if (lower.includes('footstep') || lower.includes('walk') || lower.includes('run') || lower.includes('dance') || lower.includes('beat')) {
-    filterExpr = `aevalsrc='0.35*sin(2*PI*110*t)*exp(-14*mod(t,0.5))+0.12*sin(2*PI*220*t)*exp(-8*mod(t+0.25,0.5))':s=44100:d=${d},lowpass=f=1400,afade=t=in:st=0:d=0.2,afade=t=out:st=${Math.max(0, d - 0.4).toFixed(2)}:d=0.4`;
+    filterExpr = `aevalsrc='0.35*sin(2*PI*110*t)*exp(-14*mod(t,0.5))+0.12*sin(2*PI*220*t)*exp(-8*mod(t+0.25,0.5))':s=44100:d=${dStr},lowpass=f=1400,afade=t=in:st=0:d=0.2,afade=t=out:st=${Math.max(0, d - 0.4).toFixed(2)}:d=0.4`;
   } else if (lower.includes('city') || lower.includes('traffic') || lower.includes('street') || lower.includes('cyber') || lower.includes('neon')) {
-    filterExpr = `aevalsrc='0.14*sin(2*PI*65*t)+0.09*sin(2*PI*130*t)*(0.6+0.4*sin(2*PI*0.35*t))+0.05*sin(2*PI*392*t)*(0.5+0.5*sin(2*PI*0.2*t))':s=44100:d=${d},lowpass=f=2400,afade=t=in:st=0:d=0.5,afade=t=out:st=${Math.max(0, d - 0.5).toFixed(2)}:d=0.5`;
+    filterExpr = `aevalsrc='0.14*sin(2*PI*65*t)+0.09*sin(2*PI*130*t)*(0.6+0.4*sin(2*PI*0.35*t))+0.05*sin(2*PI*392*t)*(0.5+0.5*sin(2*PI*0.2*t))':s=44100:d=${dStr},lowpass=f=2400,afade=t=in:st=0:d=0.5,afade=t=out:st=${Math.max(0, d - 0.5).toFixed(2)}:d=0.5`;
   } else {
     // Warm cinematic synth/ambient pad
-    filterExpr = `aevalsrc='0.14*sin(2*PI*110*t)+0.10*sin(2*PI*164.81*t)*(0.7+0.3*sin(2*PI*0.25*t))+0.07*sin(2*PI*220*t)*(0.6+0.4*cos(2*PI*0.18*t))':s=44100:d=${d},lowpass=f=2200,aecho=0.6:0.7:60:0.3,afade=t=in:st=0:d=0.5,afade=t=out:st=${Math.max(0, d - 0.6).toFixed(2)}:d=0.6`;
+    filterExpr = `aevalsrc='0.14*sin(2*PI*110*t)+0.10*sin(2*PI*164.81*t)*(0.7+0.3*sin(2*PI*0.25*t))+0.07*sin(2*PI*220*t)*(0.6+0.4*cos(2*PI*0.18*t))':s=44100:d=${dStr},lowpass=f=2200,aecho=0.6:0.7:60:0.3,afade=t=in:st=0:d=0.5,afade=t=out:st=${Math.max(0, d - 0.6).toFixed(2)}:d=0.6`;
   }
 
   await runFfmpeg([
@@ -622,8 +623,8 @@ export async function synthesizeMotionClip(options: {
 
   let audioFile = options.audioPath;
   let tempAudio = false;
-  if (!audioFile && options.audioCue) {
-    const sfx = await generateProceduralSfx(options.audioCue, duration);
+  if (!audioFile && options.audioCue?.trim()) {
+    const sfx = await generateProceduralSfx(options.audioCue.trim(), duration);
     audioFile = sfx.filePath;
     tempAudio = true;
   }
@@ -635,6 +636,8 @@ export async function synthesizeMotionClip(options: {
       args.push('-i', audioFile);
     }
     args.push(
+      '-map',
+      '0:v:0',
       '-vf',
       filters.join(','),
       '-t',
@@ -653,7 +656,7 @@ export async function synthesizeMotionClip(options: {
       '+faststart'
     );
     if (audioFile) {
-      args.push('-c:a', 'aac', '-b:a', '192k', '-shortest');
+      args.push('-map', '1:a:0', '-c:a', 'aac', '-b:a', '192k', '-shortest');
     } else {
       args.push('-an');
     }

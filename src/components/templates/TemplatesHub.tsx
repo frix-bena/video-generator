@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Loader2, Sparkles, Upload } from 'lucide-react';
 import { type StudioJob, submitStudioJob, uploadLocalFile } from '../../state/studioStore.ts';
 import { MediaCard } from '../layout/MediaCard.tsx';
+import { safeFetchJson } from '../../utils/safeFetchJson.ts';
 
 interface VideoTemplate {
   id: string;
@@ -26,9 +27,8 @@ export const TemplatesHub: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    fetch('/api/v2/templates')
-      .then((r) => r.json())
-      .then((d: { videoTemplates?: VideoTemplate[] }) => {
+    safeFetchJson<{ videoTemplates?: VideoTemplate[] }>('/api/v2/templates')
+      .then((d) => {
         if (d.videoTemplates) {
           setTemplates(d.videoTemplates);
           setSelected(d.videoTemplates[0] || null);

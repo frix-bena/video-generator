@@ -20,6 +20,7 @@ import {
   useStudioStore,
 } from '../../state/studioStore.ts';
 import { MediaCard } from '../layout/MediaCard.tsx';
+import { safeFetchJson } from '../../utils/safeFetchJson.ts';
 
 interface WorldStep {
   stepIndex: number;
@@ -88,13 +89,11 @@ export const WorldR2Studio: React.FC = () => {
     setError(null);
     setExportedUrl(null);
     try {
-      const resp = await fetch('/api/v2/world/r2/start', {
+      const data = await safeFetchJson<WorldSession>('/api/v2/world/r2/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ prompt, seedImage: seedImage || undefined, aspectRatio, resolution, ambientAudio }),
       });
-      const data = (await resp.json()) as WorldSession & { error?: string };
-      if (!resp.ok) throw new Error(data.error || 'Failed to launch R2 World');
       setSession(data);
       setActiveStepIdx(0);
     } catch (err) {
@@ -109,13 +108,14 @@ export const WorldR2Studio: React.FC = () => {
     setBusy(true);
     setError(null);
     try {
-      const resp = await fetch(`/api/v2/world/r2/${session.sessionId}/step`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action, mutationPrompt: mutation }),
-      });
-      const data = (await resp.json()) as { session: WorldSession; step: WorldStep; error?: string };
-      if (!resp.ok) throw new Error(data.error || 'World step failed');
+      const data = await safeFetchJson<{ session: WorldSession; step: WorldStep }>(
+        `/api/v2/world/r2/${session.sessionId}/step`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action, mutationPrompt: mutation }),
+        }
+      );
       setSession(data.session);
       setActiveStepIdx(data.session.steps.length - 1);
       if (mutation) setMutationInput('');
