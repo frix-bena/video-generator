@@ -60,9 +60,14 @@ export const VideoEngineBanner: React.FC<{
   const store = useStudioStore();
   const vd = store.providers?.videoDiffusion;
   const hasRealBackend = vd?.hasRealVideoBackend ?? false;
+  const hfProvider = vd?.providers.find((p) => p.provider === 'hf-spaces-free');
+  const hasHfToken = Boolean(
+    hfProvider?.keyPreview && hfProvider.keyPreview !== 'free-anonymous'
+  );
+  const quotaMessage = (errorText || lastJob?.error || '').trim();
   const isQuotaError =
     lastJob?.metadata?.errorCode === 'HF_ZEROGPU_QUOTA_EXCEEDED' ||
-    Boolean(errorText && errorText.toLowerCase().includes('zerogpu'));
+    Boolean(quotaMessage && quotaMessage.toLowerCase().includes('zerogpu'));
   const isBackendError =
     isQuotaError ||
     lastJob?.metadata?.errorCode === 'NO_VIDEO_DIFFUSION_BACKEND' ||
@@ -88,16 +93,31 @@ export const VideoEngineBanner: React.FC<{
             {isStoryboardRender
               ? 'Storyboard / Ken Burns Preview Mode Active (Static Keyframe Motion)'
               : isQuotaError
-              ? 'Hugging Face ZeroGPU Free Quota Reached'
+              ? hasHfToken
+                ? 'Hugging Face ZeroGPU Quota Reached (HF_TOKEN Active)'
+                : 'Hugging Face ZeroGPU Free Quota Reached'
               : 'Real Video Diffusion Backend Not Active'}
           </div>
           <div>
             {isQuotaError ? (
-              <>
-                Add a free <code>HF_TOKEN</code> or paste a free Google Colab T4{' '}
-                <code>COMFYUI_URL</code> in <strong>Backends &amp; Keys</strong> (live, no restart
-                required).
-              </>
+              quotaMessage ? (
+                <span>{quotaMessage}</span>
+              ) : hasHfToken ? (
+                <>
+                  Your active <code>HF_TOKEN</code> has reached its current ZeroGPU quota. Try a
+                  shorter clip, wait for the quota reset, upgrade to Hugging Face PRO, or connect
+                  Colab <code>COMFYUI_URL</code>, <code>FAL_KEY</code>, or{' '}
+                  <code>REPLICATE_API_TOKEN</code> in <strong>Backends &amp; Keys</strong> (live, no
+                  restart required).
+                </>
+              ) : (
+                <>
+                  Add a free <code>HF_TOKEN</code> or paste a free Google Colab T4{' '}
+                  <code>COMFYUI_URL</code>, <code>FAL_KEY</code>, or{' '}
+                  <code>REPLICATE_API_TOKEN</code> in <strong>Backends &amp; Keys</strong> (live, no
+                  restart required).
+                </>
+              )
             ) : (
               <>
                 Real video motion requires an active video diffusion backend (connect{' '}

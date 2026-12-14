@@ -65,16 +65,82 @@ export interface HfSpacesVideoResult {
   providerAttempts: string[];
 }
 
+export interface ZeroGpuQuotaInfo {
+  requestedSeconds?: number;
+  leftSeconds?: number;
+  resetIn?: string;
+}
+
+const MIN_QUOTA_FOR_FALLBACK_SEC = 30;
+const ZEROGPU_PARTIAL_QUOTA_RE = /(\d+)s\s+requested\s+vs\.\s*(-?\d+)s\s+left/i;
+const ZEROGPU_RESET_RE =
+  /(?:try again|resets?|available again|wait)\s+(?:in\s+)?(\d{1,2}:\d{2}(?::\d{2})?|\d+\s*(?:h(?:ours?|rs?)?|m(?:in(?:ute)?s?)?|s(?:ec(?:ond)?s?)?)(?:\s*,?\s*\d+\s*(?:m(?:in(?:ute)?s?)?|s(?:ec(?:ond)?s?)?))*)/i;
+
+export function parseZeroGpuQuotaInfo(text: string): ZeroGpuQuotaInfo {
+  const info: ZeroGpuQuotaInfo = {};
+  const quotaMatch = ZEROGPU_PARTIAL_QUOTA_RE.exec(text);
+  if (quotaMatch) {
+    const requested = Number.parseInt(quotaMatch[1], 10);
+    const left = Number.parseInt(quotaMatch[2], 10);
+    if (Number.isFinite(requested)) info.requestedSeconds = requested;
+    if (Number.isFinite(left)) info.leftSeconds = left;
+  }
+  const resetMatch = ZEROGPU_RESET_RE.exec(text);
+  if (resetMatch?.[1]) {
+    info.resetIn = resetMatch[1].trim();
+  }
+  return info;
+}
+
+function isHfTokenConfigured(): boolean {
+  return Boolean(process.env.HF_TOKEN?.trim() || getEnv().hfToken?.trim());
+}
+
+function formatZeroGpuQuotaMessage(
+  detail: string,
+  quotaInfo: ZeroGpuQuotaInfo,
+  hasHfToken: boolean
+): string {
+  const summaryParts: string[] = [];
+  if (quotaInfo.leftSeconds !== undefined) {
+    const remaining = Math.max(0, quotaInfo.leftSeconds);
+    if (quotaInfo.requestedSeconds !== undefined) {
+      summaryParts.push(`${quotaInfo.requestedSeconds}s requested vs. ${remaining}s left`);
+    } else {
+      summaryParts.push(`${remaining}s remaining`);
+    }
+  }
+  if (quotaInfo.resetIn) {
+    summaryParts.push(`resets in ${quotaInfo.resetIn}`);
+  }
+  const summary = summaryParts.length > 0 ? summaryParts.join('; ') : detail;
+
+  if (hasHfToken) {
+    return `Hugging Face ZeroGPU quota exceeded for your active HF_TOKEN (${summary}). Try using a shorter clip, waiting for the quota reset, upgrading to Hugging Face PRO, or connecting Colab COMFYUI_URL, FAL_KEY, or REPLICATE_API_TOKEN in "Backends & Keys".`;
+  }
+
+  return `Hugging Face ZeroGPU daily free quota reached (${summary}). Open "Backends & Keys" in the top bar to add a free HF_TOKEN for higher ZeroGPU quota, or connect a free Google Colab T4 COMFYUI_URL, FAL_KEY, or REPLICATE_API_TOKEN (zero manual .env editing required).`;
+}
+
 export class HfSpacesQuotaError extends Error {
   public readonly code = 'HF_ZEROGPU_QUOTA_EXCEEDED';
   public readonly attempts: string[];
+  public readonly quotaInfo: ZeroGpuQuotaInfo;
+  public readonly hasHfToken: boolean;
 
-  constructor(detail: string, attempts: string[]) {
-    super(
-      `Hugging Face ZeroGPU daily free quota reached (${detail}). Open "Backends & Keys" in the top bar to add a free HF_TOKEN for higher ZeroGPU quota, or connect a free Google Colab T4 COMFYUI_URL (zero manual .env editing required).`
-    );
+  constructor(detail: string, attempts: string[], quotaInfo?: ZeroGpuQuotaInfo) {
+    const parsed = parseZeroGpuQuotaInfo(detail);
+    const merged: ZeroGpuQuotaInfo = {
+      requestedSeconds: quotaInfo?.requestedSeconds ?? parsed.requestedSeconds,
+      leftSeconds: quotaInfo?.leftSeconds ?? parsed.leftSeconds,
+      resetIn: quotaInfo?.resetIn ?? parsed.resetIn,
+    };
+    const hasHfToken = isHfTokenConfigured();
+    super(formatZeroGpuQuotaMessage(detail, merged, hasHfToken));
     this.name = 'HfSpacesQuotaError';
     this.attempts = attempts;
+    this.quotaInfo = merged;
+    this.hasHfToken = hasHfToken;
   }
 }
 
@@ -117,6 +183,7 @@ export interface SpaceCandidate {
   hasNativeAudio: boolean;
   minDurationSec: number;
   maxDurationSec: number;
+  turboMaxDurationSec?: number;
   dimMultiple: number;
   connectTimeoutMs: number;
   predictTimeoutMs: number;
@@ -124,8 +191,8 @@ export interface SpaceCandidate {
 
 /**
  * Fast distilled ZeroGPU cascade in exact priority order:
- * 1. Primary (T2V + I2V + Built-in Audio, up to 10s/clip): Lightricks/LTX-2-3
- * 2. Secondary (Fast T2V + I2V, up to 8.5s/clip): Lightricks/ltx-video-distilled
+ * 1. Primary (T2V + I2V + Built-in Audio, 5s Turbo / up to 10s Quality): Lightricks/LTX-2-3
+ * 2. Secondary (Fast T2V + I2V, up to 8.5s/clip; clamped to 4s-5s on partial quota): Lightricks/ltx-video-distilled
  * 3. Tertiary (Ultra-fast 6-step / 4-step I2V continuation):
  *    - zerogpu-aoti/wan2-2-fp8da-aoti-faster (6-step AOTI)
  *    - multimodalart/wan2-1-fast (4-step CausVid)
@@ -141,6 +208,7 @@ export const SPACE_CASCADE: SpaceCandidate[] = [
     hasNativeAudio: true,
     minDurationSec: 1,
     maxDurationSec: 10,
+    turboMaxDurationSec: 5,
     dimMultiple: 64,
     connectTimeoutMs: 25_000,
     predictTimeoutMs: 240_000,
@@ -199,10 +267,47 @@ export const SPACE_CASCADE: SpaceCandidate[] = [
   },
 ];
 
-export function getSpaceMaxDurationSec(spaceId?: string): number {
-  if (!spaceId) return SPACE_CASCADE[0].maxDurationSec;
-  const hit = SPACE_CASCADE.find((c) => c.spaceId === spaceId);
-  return hit ? hit.maxDurationSec : SPACE_CASCADE[0].maxDurationSec;
+function resolveEffectiveMaxDurationSec(
+  candidate: SpaceCandidate,
+  speedMode: SpeedMode,
+  partialQuotaLeftSeconds?: number
+): number {
+  let maxSec =
+    speedMode === 'turbo' && candidate.turboMaxDurationSec !== undefined
+      ? Math.min(candidate.maxDurationSec, candidate.turboMaxDurationSec)
+      : candidate.maxDurationSec;
+
+  if (partialQuotaLeftSeconds !== undefined) {
+    switch (candidate.spaceId) {
+      case 'Lightricks/LTX-2-3':
+        maxSec = Math.min(maxSec, 5);
+        break;
+      case 'Lightricks/ltx-video-distilled':
+        maxSec = Math.min(maxSec, partialQuotaLeftSeconds < 60 ? 4 : 5);
+        break;
+      case 'zerogpu-aoti/wan2-2-fp8da-aoti-faster':
+        maxSec = Math.min(maxSec, partialQuotaLeftSeconds < 50 ? 3.5 : 4.5);
+        break;
+      case 'multimodalart/wan2-1-fast':
+        maxSec = Math.min(maxSec, partialQuotaLeftSeconds < 40 ? 2.5 : 3.4);
+        break;
+      case 'Wan-AI/Wan2.1':
+        maxSec = Math.min(maxSec, 3);
+        break;
+      default:
+        maxSec = Math.min(maxSec, 4);
+        break;
+    }
+  }
+
+  return Math.max(candidate.minDurationSec, maxSec);
+}
+
+export function getSpaceMaxDurationSec(spaceId?: string, speedMode: SpeedMode = 'turbo'): number {
+  const hit = spaceId
+    ? SPACE_CASCADE.find((c) => c.spaceId === spaceId) ?? SPACE_CASCADE[0]
+    : SPACE_CASCADE[0];
+  return resolveEffectiveMaxDurationSec(hit, speedMode);
 }
 
 function isQuotaErrorText(text: string): boolean {
@@ -272,9 +377,11 @@ function snapToMultiple(val: number, multiple: number, min?: number, max?: numbe
 function resolveSpaceDimensions(
   aspectRatio: string,
   candidate: SpaceCandidate,
-  speedMode: SpeedMode
+  speedMode: SpeedMode,
+  conserveQuota = false
 ): { width: number; height: number } {
-  const useQualityDims = speedMode === 'quality' && candidate.spaceId === 'Lightricks/LTX-2-3';
+  const useQualityDims =
+    !conserveQuota && speedMode === 'quality' && candidate.spaceId === 'Lightricks/LTX-2-3';
   if (useQualityDims) {
     switch (aspectRatio) {
       case '9:16':
@@ -426,15 +533,18 @@ function buildDynamicPredictArgs(params: {
   def: GradioEndpointDef;
   prompt: string;
   durationSec: number;
+  effectiveMaxDurationSec: number;
   aspectRatio: string;
   speedMode: SpeedMode;
+  conserveQuota?: boolean;
   seed?: number;
   imagePath?: string;
 }): unknown[] {
   const { width: targetW, height: targetH } = resolveSpaceDimensions(
     params.aspectRatio,
     params.candidate,
-    params.speedMode
+    params.speedMode,
+    Boolean(params.conserveQuota)
   );
   const isI2v = Boolean(params.imagePath) && !/text.?to.?video|t2v/i.test(params.endpoint);
   const effectiveSeed =
@@ -527,13 +637,13 @@ function buildDynamicPredictArgs(params: {
       }
     }
 
-    // 8. Duration (seconds) — intersect candidate bounds and live schema bounds
+    // 8. Duration (seconds) — intersect candidate bounds, mode/quota cap, and live schema bounds
     if (name.includes('duration') || label.includes('duration')) {
       const minD = Math.max(params.candidate.minDurationSec, bounds.min ?? 0.3);
-      const maxD = Math.min(params.candidate.maxDurationSec, bounds.max ?? 10);
+      const maxD = Math.max(minD, Math.min(params.effectiveMaxDurationSec, bounds.max ?? 10));
       const clamped = clamp(params.durationSec, minD, maxD);
       const defNum = typeof p.parameter_default === 'number' ? p.parameter_default : 3;
-      // Preserve 0.5/0.1 precision on sliders like LTX-2-3 (1..10) and LTX-distilled (3..8.5)
+      // Preserve integer precision on LTX-2-3 (1..10) and 0.1 precision on sliders like LTX-distilled (3..8.5)
       if (params.candidate.spaceId === 'Lightricks/LTX-2-3') {
         return Math.round(clamped);
       }
@@ -542,7 +652,15 @@ function buildDynamicPredictArgs(params: {
         : Number(clamped.toFixed(1));
     }
 
-    // 9. Seed / randomize_seed
+    // 9. Enforce 4-step fast inference on multimodalart/wan2-1-fast
+    if (
+      params.candidate.spaceId === 'multimodalart/wan2-1-fast' &&
+      (name.includes('step') || label.includes('step'))
+    ) {
+      return Math.round(clamp(4, bounds.min ?? 1, bounds.max ?? 10));
+    }
+
+    // 10. Seed / randomize_seed
     if (name.includes('randomize') || label.includes('randomize')) {
       return randomizeSeed;
     }
@@ -550,7 +668,7 @@ function buildDynamicPredictArgs(params: {
       return Math.round(clamp(effectiveSeed, bounds.min ?? 0, bounds.max ?? 2_147_483_647));
     }
 
-    // 10. Preserve Space default for guidance, steps, frames, improve_texture, etc.
+    // 11. Preserve Space default for guidance, steps, frames, improve_texture, etc.
     if (p.parameter_has_default && p.parameter_default !== undefined) {
       return p.parameter_default;
     }
@@ -686,10 +804,23 @@ export async function generateVideoViaHfSpaces(
   let keyframeModel = options.keyframeModel || 'hf-zerogpu-native';
 
   const quotaErrors: string[] = [];
+  let bestQuotaInfo: ZeroGpuQuotaInfo | undefined;
+  let partialQuotaLeftSeconds: number | undefined;
   const errors: string[] = [];
   const candidates = buildOrderedCandidates(options.preferredSpaceId);
 
   for (const candidate of candidates) {
+    // If a lighter Space already hit partial quota, skip backtracking to the heavier LTX-2-3 Space
+    if (
+      partialQuotaLeftSeconds !== undefined &&
+      candidate.spaceId === 'Lightricks/LTX-2-3'
+    ) {
+      attempts.push(
+        `hf-spaces-free (${candidate.spaceId}): skipped (heavier Space during partial-quota fallback with ${partialQuotaLeftSeconds}s left)`
+      );
+      continue;
+    }
+
     let localImageForSpace = keyframePath;
 
     if (candidate.requiresImage && !localImageForSpace) {
@@ -747,14 +878,21 @@ export async function generateVideoViaHfSpaces(
         throw new Error(`No video generation endpoint discovered in ${candidate.spaceId} view_api()`);
       }
 
+      const effectiveMaxDurationSec = resolveEffectiveMaxDurationSec(
+        candidate,
+        speedMode,
+        partialQuotaLeftSeconds
+      );
       const args = buildDynamicPredictArgs({
         candidate,
         endpoint: resolved.endpoint,
         def: resolved.def,
         prompt: options.prompt,
         durationSec: options.durationSec,
+        effectiveMaxDurationSec,
         aspectRatio: options.aspectRatio,
         speedMode,
+        conserveQuota: partialQuotaLeftSeconds !== undefined,
         seed: options.seed,
         imagePath: hasImage ? localImageForSpace : undefined,
       });
@@ -827,7 +965,7 @@ export async function generateVideoViaHfSpaces(
         duration: normalized.duration,
         hasAudio: normalized.hasAudio,
         preservedNativeAudio: rawProbe.hasAudio,
-        maxChunkDurationSec: candidate.maxDurationSec,
+        maxChunkDurationSec: effectiveMaxDurationSec,
         renderBackend: candidate.badge,
         spaceId: candidate.spaceId,
         endpoint: resolved.endpoint,
@@ -836,13 +974,57 @@ export async function generateVideoViaHfSpaces(
       };
     } catch (err: unknown) {
       const rawMsg = err instanceof Error ? err.message : String(err);
-      const cleanMsg = rawMsg.replace(/\s+/g, ' ').trim().slice(0, 320);
+      const normalizedMsg = rawMsg.replace(/\s+/g, ' ').trim();
+      const cleanMsg = normalizedMsg.slice(0, 320);
+      schemaCache.delete(candidate.spaceId);
+
+      const quotaInfo = parseZeroGpuQuotaInfo(normalizedMsg);
+      const isQuota = isQuotaErrorText(normalizedMsg) || quotaInfo.leftSeconds !== undefined;
+
+      if (isQuota) {
+        quotaErrors.push(`${candidate.spaceId}: ${cleanMsg}`);
+        if (
+          quotaInfo.leftSeconds !== undefined ||
+          quotaInfo.requestedSeconds !== undefined ||
+          quotaInfo.resetIn !== undefined
+        ) {
+          bestQuotaInfo = {
+            requestedSeconds: quotaInfo.requestedSeconds ?? bestQuotaInfo?.requestedSeconds,
+            leftSeconds: quotaInfo.leftSeconds ?? bestQuotaInfo?.leftSeconds,
+            resetIn: quotaInfo.resetIn ?? bestQuotaInfo?.resetIn,
+          };
+        }
+
+        if (
+          quotaInfo.leftSeconds !== undefined &&
+          quotaInfo.leftSeconds < MIN_QUOTA_FOR_FALLBACK_SEC
+        ) {
+          attempts.push(
+            `hf-spaces-free (${candidate.spaceId}): quota exhausted (${
+              quotaInfo.requestedSeconds ?? '?'
+            }s requested vs. ${quotaInfo.leftSeconds}s left < ${MIN_QUOTA_FOR_FALLBACK_SEC}s) — aborting cascade`
+          );
+          errors.push(`${candidate.spaceId}: ${cleanMsg}`);
+          throw new HfSpacesQuotaError(`${candidate.spaceId}: ${cleanMsg}`, attempts, bestQuotaInfo);
+        }
+
+        if (
+          quotaInfo.leftSeconds !== undefined &&
+          quotaInfo.leftSeconds >= MIN_QUOTA_FOR_FALLBACK_SEC
+        ) {
+          partialQuotaLeftSeconds = quotaInfo.leftSeconds;
+          attempts.push(
+            `hf-spaces-free (${candidate.spaceId}): partial quota (${
+              quotaInfo.requestedSeconds ?? '?'
+            }s requested vs. ${quotaInfo.leftSeconds}s left >= ${MIN_QUOTA_FOR_FALLBACK_SEC}s) — falling back to lighter Spaces`
+          );
+          errors.push(`${candidate.spaceId}: ${cleanMsg}`);
+          continue;
+        }
+      }
+
       attempts.push(`hf-spaces-free (${candidate.spaceId}): failed (${cleanMsg})`);
       errors.push(`${candidate.spaceId}: ${cleanMsg}`);
-      if (isQuotaErrorText(cleanMsg)) {
-        quotaErrors.push(`${candidate.spaceId}: ${cleanMsg}`);
-      }
-      schemaCache.delete(candidate.spaceId);
     } finally {
       try {
         client?.close();
@@ -853,10 +1035,17 @@ export async function generateVideoViaHfSpaces(
   }
 
   if (quotaErrors.length > 0) {
-    throw new HfSpacesQuotaError(quotaErrors[0], attempts);
+    throw new HfSpacesQuotaError(
+      quotaErrors[quotaErrors.length - 1],
+      attempts,
+      bestQuotaInfo
+    );
   }
 
+  const hasHfToken = isHfTokenConfigured();
   throw new Error(
-    `All Hugging Face ZeroGPU Spaces failed (${errors.join(' | ')}). You can add a free HF_TOKEN or connect a Colab COMFYUI_URL in "Backends & Keys".`
+    hasHfToken
+      ? `All Hugging Face ZeroGPU Spaces failed (${errors.join(' | ')}). Try a shorter clip, or connect Colab COMFYUI_URL, FAL_KEY, or REPLICATE_API_TOKEN in "Backends & Keys".`
+      : `All Hugging Face ZeroGPU Spaces failed (${errors.join(' | ')}). You can add a free HF_TOKEN or connect a Colab COMFYUI_URL, FAL_KEY, or REPLICATE_API_TOKEN in "Backends & Keys".`
   );
 }

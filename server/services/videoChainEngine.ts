@@ -170,9 +170,10 @@ function isQuotaError(err: unknown): boolean {
   );
 }
 
-function estimateClipBeatCount(requestedDuration: number): number {
-  if (requestedDuration <= 10) return 1;
-  return Math.max(2, Math.min(24, Math.ceil(requestedDuration / 8)));
+function estimateClipBeatCount(requestedDuration: number, speedMode: SpeedMode = 'turbo'): number {
+  const maxSeg = getSpaceMaxDurationSec(undefined, speedMode);
+  if (requestedDuration <= maxSeg) return 1;
+  return Math.max(2, Math.min(24, Math.ceil(requestedDuration / Math.max(4, maxSeg))));
 }
 
 /**
@@ -209,8 +210,8 @@ export async function runVideoChain(
     plan = existingCheckpoint.plan;
   } else {
     const desiredBeats = req.multiShot
-      ? Math.max(2, estimateClipBeatCount(requestedDuration))
-      : estimateClipBeatCount(requestedDuration);
+      ? Math.max(2, estimateClipBeatCount(requestedDuration, speedMode))
+      : estimateClipBeatCount(requestedDuration, speedMode);
     req.report(
       mapPct(0.04),
       `Planning ${desiredBeats} cinematic beat${desiredBeats > 1 ? 's' : ''} upfront with Nemotron 3.5 Director...`
@@ -253,7 +254,7 @@ export async function runVideoChain(
   let preferredSpaceId = existingCheckpoint?.preferredSpaceId;
   let renderBackend: VideoEngineBadge = existingCheckpoint?.renderBackend || 'ltx-2-3';
   let spaceMaxSeconds =
-    existingCheckpoint?.spaceMaxSeconds || getSpaceMaxDurationSec(preferredSpaceId);
+    existingCheckpoint?.spaceMaxSeconds || getSpaceMaxDurationSec(preferredSpaceId, speedMode);
   const providerAttempts: string[] = [];
 
   const checkpoint: VideoChainCheckpoint = {
