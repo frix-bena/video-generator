@@ -23,10 +23,20 @@ const RUNTIME_BACKEND_FIELD_MAP: ReadonlyArray<{
   { field: 'replicateToken', envKey: 'REPLICATE_API_TOKEN' },
 ];
 
+export function cleanEnvKey(raw?: string): string {
+  if (!raw) return '';
+  let val = raw.replace(/[\r\n\0]+/g, '').trim();
+  while (
+    val.length >= 2 &&
+    ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))
+  ) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
+
 function sanitizeRuntimeSetting(raw: unknown, stripTrailingSlashes = false): string {
-  const cleaned = String(raw ?? '')
-    .replace(/[\r\n\0]+/g, '')
-    .trim();
+  const cleaned = cleanEnvKey(String(raw ?? ''));
   return stripTrailingSlashes ? cleaned.replace(/\/+$/, '') : cleaned;
 }
 
@@ -145,7 +155,10 @@ export interface EnvConfig {
 }
 
 const DEPRECATED_MODELS = new Set([
-  'black-forest-labs/flux.1-dev',
+  'qwen/qwen-image',
+  'qwen-image',
+  'black-forest-labs/flux.1-schnell',
+  'flux.1-schnell',
   'stabilityai/stable-video-diffusion',
   'nvidia/stable-video-diffusion',
 ]);
@@ -190,12 +203,12 @@ export function getEnv(): EnvConfig {
     port: Number(process.env.PORT) || 3001,
     outputDir,
     uploadsDir,
-    nvidiaApiKey: process.env.NVIDIA_API_KEY?.trim() || '',
+    nvidiaApiKey: cleanEnvKey(process.env.NVIDIA_API_KEY),
     nvidiaIntegrateBaseUrl: (
-      process.env.NVIDIA_INTEGRATE_BASE_URL?.trim() || 'https://integrate.api.nvidia.com/v1'
+      cleanEnvKey(process.env.NVIDIA_INTEGRATE_BASE_URL) || 'https://integrate.api.nvidia.com/v1'
     ).replace(/\/+$/, ''),
     nvidiaGenaiBaseUrl: (
-      process.env.NVIDIA_GENAI_BASE_URL?.trim() || 'https://ai.api.nvidia.com/v1/genai'
+      cleanEnvKey(process.env.NVIDIA_GENAI_BASE_URL) || 'https://ai.api.nvidia.com/v1/genai'
     ).replace(/\/+$/, ''),
     nvidiaDirectorModel: cleanModel(
       process.env.NVIDIA_DIRECTOR_MODEL,
@@ -215,20 +228,19 @@ export function getEnv(): EnvConfig {
     ),
     nvidiaImageFallbackModels: parseList(process.env.NVIDIA_IMAGE_FALLBACK_MODELS, [
       'black-forest-labs/flux-3-image-klein',
-      'qwen/qwen-image',
-      'black-forest-labs/flux.1-schnell',
+      'black-forest-labs/flux.1-dev',
     ]),
     nvidiaVideoModel: cleanModel(process.env.NVIDIA_VIDEO_MODEL, 'wan-ai/wan2.2-animate-2-14b'),
     nvidiaWorldModel: cleanModel(process.env.NVIDIA_WORLD_MODEL, 'nvidia/cosmos-1_0-diffusion-7b'),
-    comfyuiUrl: (process.env.COMFYUI_URL?.trim() || '').replace(/\/+$/, ''),
+    comfyuiUrl: cleanEnvKey(process.env.COMFYUI_URL).replace(/\/+$/, ''),
     comfyuiVideoWorkflow,
-    hfToken: process.env.HF_TOKEN?.trim() || '',
-    falKey: process.env.FAL_KEY?.trim() || '',
-    falT2vModel: process.env.FAL_T2V_MODEL?.trim() || 'fal-ai/wan-t2v',
-    falI2vModel: process.env.FAL_I2V_MODEL?.trim() || 'fal-ai/wan-i2v',
-    replicateApiToken: process.env.REPLICATE_API_TOKEN?.trim() || '',
+    hfToken: cleanEnvKey(process.env.HF_TOKEN),
+    falKey: cleanEnvKey(process.env.FAL_KEY),
+    falT2vModel: cleanEnvKey(process.env.FAL_T2V_MODEL) || 'fal-ai/wan-t2v',
+    falI2vModel: cleanEnvKey(process.env.FAL_I2V_MODEL) || 'fal-ai/wan-i2v',
+    replicateApiToken: cleanEnvKey(process.env.REPLICATE_API_TOKEN),
     replicateVideoModel:
-      process.env.REPLICATE_VIDEO_MODEL?.trim() || 'wan-video/wan-2.1-t2v-480p',
+      cleanEnvKey(process.env.REPLICATE_VIDEO_MODEL) || 'wan-video/wan-2.1-t2v-480p',
     allowStaticFfmpegFallback: parseBoolEnv(process.env.ALLOW_STATIC_FFMPEG_FALLBACK, false),
   };
 }
@@ -326,6 +338,10 @@ export function recordNvidiaHostedVideoStatus(
   detail?: string
 ): void {
   lastNvidiaVideoProbe = { status, detail };
+}
+
+export function isNvidiaHostedVideoUnavailable(): boolean {
+  return lastNvidiaVideoProbe.status === 'unavailable';
 }
 
 export function resetComfyProbeCache(): void {
@@ -480,8 +496,8 @@ function buildVideoDiffusionHealth(env: EnvConfig, comfyReachable: boolean): Vid
         : lastNvidiaVideoProbe.status === 'active'
         ? `Hosted video NIM verified (${env.nvidiaVideoModel})`
         : lastNvidiaVideoProbe.status === 'unavailable'
-        ? `Hosted video endpoint unavailable (${lastNvidiaVideoProbe.detail || 'HTTP 404'}). NVIDIA_API_KEY still powers Director, Super VL, Agent Chat, and FLUX/Qwen keyframes.`
-        : `Account-gated NIM endpoint (${env.nvidiaVideoModel}); attempted as Priority 5 if enabled on account. NVIDIA_API_KEY always powers Director, Super VL, Agent, and FLUX/Qwen images.`,
+        ? `Hosted video endpoint unavailable (${lastNvidiaVideoProbe.detail || 'HTTP 404'}). NVIDIA_API_KEY still powers Director, Super VL, Agent Chat, and FLUX keyframes.`
+        : `Account-gated NIM endpoint (${env.nvidiaVideoModel}); attempted as Priority 5 if enabled on account. NVIDIA_API_KEY always powers Director, Super VL, Agent, and FLUX images.`,
     },
   ];
 
@@ -638,18 +654,11 @@ export function getProviderHealth(comfyReachableOverride?: boolean): ProviderHea
         description: 'High-detail cinematic image synthesis',
       },
       {
-        id: 'qwen-image',
-        label: 'Qwen-Image',
+        id: 'flux.1-dev',
+        label: 'FLUX.1 Dev',
         category: 'image',
-        backendModel: 'qwen/qwen-image',
-        description: 'Rich typography and multilingual visual layout synthesis',
-      },
-      {
-        id: 'flux.1-schnell',
-        label: 'FLUX.1 Schnell',
-        category: 'image',
-        backendModel: 'black-forest-labs/flux.1-schnell',
-        description: 'Ultra-fast 4-step image fallback',
+        backendModel: 'black-forest-labs/flux.1-dev',
+        description: 'High-fidelity FLUX.1 image synthesis fallback',
       },
       {
         id: 'wan2.2-animate',
@@ -738,14 +747,67 @@ export function resolveVideoDimensions(
   return { width, height };
 }
 
+export function snapNvidiaImageDimension(value: number): number {
+  const safe = Number.isFinite(value) ? value : 512;
+  const clamped = Math.min(1568, Math.max(512, safe));
+  const snapped = Math.round(clamped / 16) * 16;
+  return Math.min(1568, Math.max(512, snapped));
+}
+
+function clampNvidiaImageArea(width: number, height: number): { width: number; height: number } {
+  const maxArea = 1_062_400;
+  let w = snapNvidiaImageDimension(width);
+  let h = snapNvidiaImageDimension(height);
+  while (w * h > maxArea && (w > 512 || h > 512)) {
+    if (w >= h && w > 512) w -= 16;
+    else if (h > 512) h -= 16;
+    else break;
+  }
+  return { width: w, height: h };
+}
+
 /**
  * Computes NVIDIA NIM keyframe dimensions snapped to multiples of 16 within 512..1568
  * while strictly enforcing width * height <= 1,062,400 pixels.
+ * Examples: 540p 16:9 -> 960x544, 720p 16:9 -> 1024x576.
  */
-export function resolveNvidiaImageDimensions(aspectRatio: string = '16:9'): {
+export function resolveNvidiaImageDimensions(
+  aspectRatio: string = '16:9',
+  resolution?: string,
+  explicitWidth?: number,
+  explicitHeight?: number
+): {
   width: number;
   height: number;
 } {
+  if (
+    typeof explicitWidth === 'number' &&
+    Number.isFinite(explicitWidth) &&
+    explicitWidth > 0 &&
+    typeof explicitHeight === 'number' &&
+    Number.isFinite(explicitHeight) &&
+    explicitHeight > 0
+  ) {
+    return clampNvidiaImageArea(explicitWidth, explicitHeight);
+  }
+
+  const resLower = (resolution || '').trim().toLowerCase();
+  const [rw, rh] = ASPECT_RATIO_VALUES[aspectRatio as AspectRatioKey] || [16, 9];
+
+  if (resLower === '540p') {
+    const baseShort = 540;
+    const rawW = rw >= rh ? (baseShort * rw) / rh : baseShort;
+    const rawH = rw >= rh ? baseShort : (baseShort * rh) / rw;
+    return clampNvidiaImageArea(rawW, rawH);
+  }
+
+  if (resLower === '360p') {
+    const baseShort = 512;
+    const rawW = rw >= rh ? (baseShort * rw) / rh : baseShort;
+    const rawH = rw >= rh ? baseShort : (baseShort * rh) / rw;
+    return clampNvidiaImageArea(rawW, rawH);
+  }
+
   const presets: Record<string, { width: number; height: number }> = {
     '16:9': { width: 1024, height: 576 },
     '9:16': { width: 576, height: 1024 },
@@ -757,19 +819,11 @@ export function resolveNvidiaImageDimensions(aspectRatio: string = '16:9'): {
     '21:9': { width: 1344, height: 576 },
   };
   const preset = presets[aspectRatio];
-  if (preset && preset.width * preset.height <= 1_062_400) {
-    return preset;
+  if (preset) {
+    return clampNvidiaImageArea(preset.width, preset.height);
   }
 
-  const [rw, rh] = ASPECT_RATIO_VALUES[aspectRatio as AspectRatioKey] || [16, 9];
   const maxArea = 1_062_400;
   const scale = Math.sqrt(maxArea / (rw * rh));
-  let width = Math.min(1568, Math.max(512, Math.floor((rw * scale) / 16) * 16));
-  let height = Math.min(1568, Math.max(512, Math.floor((rh * scale) / 16) * 16));
-  while (width * height > maxArea && (width > 512 || height > 512)) {
-    if (width >= height && width > 512) width -= 16;
-    else if (height > 512) height -= 16;
-    else break;
-  }
-  return { width, height };
+  return clampNvidiaImageArea(rw * scale, rh * scale);
 }

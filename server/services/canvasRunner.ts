@@ -242,7 +242,7 @@ export async function executeCanvasGraph(params: {
       } else if (node.type === 'model-arena') {
         const models = Array.isArray(node.data.models) && node.data.models.length > 0
           ? (node.data.models as string[])
-          : ['black-forest-labs/flux.2-klein-4b', 'black-forest-labs/flux.1-schnell'];
+          : ['black-forest-labs/flux.2-klein-4b', 'black-forest-labs/flux-3-image-klein'];
         const aspectRatio = String(node.data.aspectRatio || '16:9');
         const arenaItems: CanvasNodeOutput['items'] = [];
         for (const m of models.slice(0, 4)) {

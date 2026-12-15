@@ -2,15 +2,19 @@ import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import {
+  cleanEnvKey,
   getEnv,
+  isNvidiaHostedVideoUnavailable,
   probeComfyUIReachable,
   recordNvidiaHostedVideoStatus,
   resolveFalEngineBadge,
   resolveNvidiaImageDimensions,
   resolveReplicateEngineBadge,
+  snapNvidiaImageDimension,
 } from '../config/env.ts';
 import {
   HfSpacesQuotaError,
+  generateImageViaHfFluxSchnell,
   generateVideoViaHfSpaces,
 } from './hfSpacesVideo.ts';
 import {
@@ -129,8 +133,14 @@ export function sanitizePrompt(raw: string, maxLen: number = MAX_IMAGE_PROMPT_CH
   return cleaned.slice(0, maxLen).trim();
 }
 
+function getCleanNvidiaApiKey(): string {
+  const fromEnv = cleanEnvKey(getEnv().nvidiaApiKey);
+  if (fromEnv) return fromEnv;
+  return cleanEnvKey(process.env.NVIDIA_API_KEY);
+}
+
 function requireApiKey(): string {
-  const { nvidiaApiKey } = getEnv();
+  const nvidiaApiKey = getCleanNvidiaApiKey();
   if (!nvidiaApiKey || nvidiaApiKey.length < 8) {
     throw new Error('NVIDIA_API_KEY is not configured in .env. Please add a valid nvapi- key.');
   }
@@ -508,7 +518,8 @@ export async function transcribeOrAlignAudio(options: {
   const duration = Math.max(2, info.duration);
 
   // Attempt NVIDIA Nemotron Transcribe endpoint if API key is present
-  if (env.nvidiaApiKey.length > 8) {
+  const nvidiaApiKey = getCleanNvidiaApiKey();
+  if (nvidiaApiKey.length > 8) {
     try {
       const audioBuf = await fsp.readFile(options.audioPath);
       const form = new FormData();
@@ -519,7 +530,7 @@ export async function transcribeOrAlignAudio(options: {
       const resp = await fetch(`${env.nvidiaIntegrateBaseUrl}/audio/transcriptions`, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${env.nvidiaApiKey}`,
+          Authorization: `Bearer ${nvidiaApiKey}`,
         },
         body: form,
         signal: AbortSignal.timeout(30_000),
@@ -602,6 +613,22 @@ export async function transcribeOrAlignAudio(options: {
   return { segments, source: 'beat-segmented', duration };
 }
 
+const DEAD_NVIDIA_IMAGE_MODELS = new Set([
+  'qwen/qwen-image',
+  'qwen-image',
+  'black-forest-labs/flux.1-schnell',
+  'flux.1-schnell',
+]);
+
+const NVIDIA_IMAGE_DEFAULT_CHAIN = [
+  'black-forest-labs/flux.2-klein-4b',
+  'black-forest-labs/flux-3-image-klein',
+  'black-forest-labs/flux.1-dev',
+] as const;
+
+export const NVIDIA_SAFETY_FILTER_MESSAGE =
+  'NVIDIA safety filter blocked this image prompt — rephrase the prompt or switch to direct Text-to-Video';
+
 function buildImagePayload(
   modelId: string,
   cleanPrompt: string,
@@ -611,12 +638,14 @@ function buildImagePayload(
   includeSeedForKlein2: boolean = true
 ): Record<string, unknown> {
   const lower = modelId.toLowerCase();
+  const snappedWidth = snapNvidiaImageDimension(width);
+  const snappedHeight = snapNvidiaImageDimension(height);
 
   if (lower.includes('flux.2-klein')) {
     const payload: Record<string, unknown> = {
       prompt: cleanPrompt,
-      width,
-      height,
+      width: snappedWidth,
+      height: snappedHeight,
       steps: 4,
     };
     if (includeSeedForKlein2 && typeof seed === 'number' && Number.isFinite(seed)) {
@@ -625,69 +654,86 @@ function buildImagePayload(
     return payload;
   }
 
-  if (lower.includes('flux-3-image-klein') || lower.includes('qwen')) {
+  if (lower.includes('flux-3-image-klein')) {
     return {
       prompt: cleanPrompt,
-      width: 1024,
-      height: 1024,
+      width: snappedWidth,
+      height: snappedHeight,
       steps: 25,
       cfg_scale: 3.5,
       samples: 1,
     };
   }
 
-  if (lower.includes('flux.1-schnell')) {
-    return {
-      prompt: cleanPrompt,
-      width,
-      height,
-      steps: 4,
-    };
-  }
-
   return {
     prompt: cleanPrompt,
-    width,
-    height,
+    width: snappedWidth,
+    height: snappedHeight,
     steps: 25,
     cfg_scale: 3.5,
     samples: 1,
   };
 }
 
-function extractBase64Image(data: Record<string, unknown>): string | null {
-  const artifacts = data.artifacts as Array<Record<string, unknown>> | undefined;
-  if (Array.isArray(artifacts) && typeof artifacts[0]?.base64 === 'string') {
-    return artifacts[0].base64;
+function nonEmptyString(val: unknown): string | null {
+  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : null;
+}
+
+function extractBase64Image(json: Record<string, unknown>): string | null {
+  // 1. NVIDIA NIM standard: json?.artifacts?.[0]?.base64
+  const artifacts = json?.artifacts as Array<Record<string, unknown>> | undefined;
+  const artifactB64 = Array.isArray(artifacts) ? nonEmptyString(artifacts[0]?.base64) : null;
+  if (artifactB64) return artifactB64;
+
+  // 2. OpenAI-compatible: json?.data?.[0]?.b64_json (or base64)
+  const arr = json?.data as Array<Record<string, unknown>> | undefined;
+  if (Array.isArray(arr) && arr[0]) {
+    const dataB64Json = nonEmptyString(arr[0]?.b64_json);
+    if (dataB64Json) return dataB64Json;
+    const dataB64 = nonEmptyString(arr[0]?.base64);
+    if (dataB64) return dataB64;
   }
-  const arr = data.data as Array<Record<string, unknown>> | undefined;
-  if (Array.isArray(arr) && typeof arr[0]?.b64_json === 'string') {
-    return arr[0].b64_json;
+
+  // 3. Direct json?.image (string or nested object)
+  const directImage = nonEmptyString(json?.image);
+  if (directImage) return directImage;
+  if (json?.image && typeof json.image === 'object') {
+    const imgObj = json.image as Record<string, unknown>;
+    const nested = nonEmptyString(imgObj.base64) || nonEmptyString(imgObj.b64_json);
+    if (nested) return nested;
   }
-  if (Array.isArray(arr) && typeof arr[0]?.base64 === 'string') {
-    return arr[0].base64;
+
+  // 4. Array json?.images?.[0] (string or nested object)
+  const images = json?.images as Array<unknown> | undefined;
+  if (Array.isArray(images) && images.length > 0) {
+    const firstStr = nonEmptyString(images[0]);
+    if (firstStr) return firstStr;
+    if (images[0] && typeof images[0] === 'object') {
+      const firstObj = images[0] as Record<string, unknown>;
+      const nested = nonEmptyString(firstObj.base64) || nonEmptyString(firstObj.b64_json);
+      if (nested) return nested;
+    }
   }
-  if (typeof data.image === 'string') {
-    return data.image;
-  }
-  if (data.image && typeof data.image === 'object') {
-    const imgObj = data.image as Record<string, unknown>;
-    if (typeof imgObj.base64 === 'string') return imgObj.base64;
-    if (typeof imgObj.b64_json === 'string') return imgObj.b64_json;
-  }
-  const images = data.images as Array<unknown> | undefined;
-  if (Array.isArray(images) && typeof images[0] === 'string') {
-    return images[0];
-  }
+
   return null;
+}
+
+function extractArtifactFinishReason(json: Record<string, unknown>): string {
+  const artifacts = json?.artifacts as Array<Record<string, unknown>> | undefined;
+  const raw = Array.isArray(artifacts) ? artifacts[0]?.finishReason : undefined;
+  return typeof raw === 'string' ? raw.trim().toUpperCase() : '';
 }
 
 /**
  * 4. Keyframe & Image Generation with strict schema validation + fallback cascade
+ *    Cascade: flux.2-klein-4b (steps: 4) -> flux-3-image-klein -> flux.1-dev
  */
 export async function generateNvidiaImage(options: {
   prompt: string;
   aspectRatio?: string;
+  resolution?: string;
+  width?: number;
+  height?: number;
   model?: string;
   seed?: number;
   prefix?: string;
@@ -695,19 +741,36 @@ export async function generateNvidiaImage(options: {
   const env = getEnv();
   const apiKey = requireApiKey();
   const sanitizedPrompt = sanitizePrompt(options.prompt, MAX_IMAGE_PROMPT_CHARS);
-  const { width, height } = resolveNvidiaImageDimensions(options.aspectRatio || '16:9');
+  const { width, height } = resolveNvidiaImageDimensions(
+    options.aspectRatio || '16:9',
+    options.resolution,
+    options.width,
+    options.height
+  );
 
-  // Map friendly UI aliases to exact NVIDIA model IDs
+  // Map friendly UI aliases to active NVIDIA model IDs
   const aliasMap: Record<string, string> = {
     'flux.2-klein-4b': 'black-forest-labs/flux.2-klein-4b',
     'flux-3-image-klein': 'black-forest-labs/flux-3-image-klein',
-    'qwen-image': 'qwen/qwen-image',
-    'flux.1-schnell': 'black-forest-labs/flux.1-schnell',
+    'flux.1-dev': 'black-forest-labs/flux.1-dev',
   };
-  const requested = options.model ? aliasMap[options.model] || options.model : env.nvidiaImageModel;
+  const rawRequested = options.model ? aliasMap[options.model] || options.model : env.nvidiaImageModel;
+  const requested = DEAD_NVIDIA_IMAGE_MODELS.has(rawRequested.toLowerCase())
+    ? NVIDIA_IMAGE_DEFAULT_CHAIN[0]
+    : rawRequested;
 
   const candidates = Array.from(
-    new Set([requested, env.nvidiaImageModel, ...env.nvidiaImageFallbackModels].filter(Boolean))
+    new Set(
+      [
+        requested,
+        env.nvidiaImageModel,
+        ...env.nvidiaImageFallbackModels,
+        ...NVIDIA_IMAGE_DEFAULT_CHAIN,
+      ]
+        .filter(Boolean)
+        .map((m) => aliasMap[m] || m)
+        .filter((m) => !DEAD_NVIDIA_IMAGE_MODELS.has(m.toLowerCase()))
+    )
   );
 
   const errors: string[] = [];
@@ -757,9 +820,20 @@ export async function generateNvidiaImage(options: {
         break;
       }
 
-      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(rawText) as Record<string, unknown>;
+      } catch {
+        errors.push(`${modelId}: response was not valid JSON`);
+        break;
+      }
+
       const rawB64 = extractBase64Image(parsed);
       if (!rawB64) {
+        const finishReason = extractArtifactFinishReason(parsed);
+        if (finishReason === 'CONTENT_FILTERED' || finishReason === 'ERROR') {
+          throw new Error(NVIDIA_SAFETY_FILTER_MESSAGE);
+        }
         errors.push(`${modelId}: response contained no image base64 payload`);
         break;
       }
@@ -776,14 +850,18 @@ export async function generateNvidiaImage(options: {
       let finalUrl = savedRaw.url;
       let finalMime = savedRaw.mimeType;
 
-      // Guarantee real PNG output in outputs/ even when upstream NIM returns JPEG bytes
+      // Guarantee real PNG output in outputs/ when possible; keep valid JPEG if conversion fails
       if (isJpeg) {
-        const pngOut = makeOutputPath(options.prefix || 'img', 'png');
-        await runFfmpeg(['-i', savedRaw.filePath, '-frames:v', '1', pngOut.filePath]);
-        await fsp.unlink(savedRaw.filePath).catch(() => {});
-        finalPath = pngOut.filePath;
-        finalUrl = pngOut.url;
-        finalMime = 'image/png';
+        try {
+          const pngOut = makeOutputPath(options.prefix || 'img', 'png');
+          await runFfmpeg(['-i', savedRaw.filePath, '-frames:v', '1', pngOut.filePath]);
+          await fsp.unlink(savedRaw.filePath).catch(() => {});
+          finalPath = pngOut.filePath;
+          finalUrl = pngOut.url;
+          finalMime = 'image/png';
+        } catch {
+          // Keep the valid saved JPEG file
+        }
       }
 
       const actualW = (payload.width as number) || width;
@@ -803,6 +881,75 @@ export async function generateNvidiaImage(options: {
   }
 
   throw new Error(`All NVIDIA NIM image models failed. Upstream details: ${errors.join(' | ')}`);
+}
+
+/**
+ * Generates a starting keyframe for Image-to-Video fallbacks.
+ * Tries NVIDIA NIM first when configured; if NVIDIA NIM rejects, filters, or fails,
+ * automatically falls back to free Hugging Face Space `black-forest-labs/FLUX.1-schnell`
+ * via `@gradio/client` instead of aborting the video render.
+ */
+export async function generateKeyframeWithHfFallback(options: {
+  prompt: string;
+  aspectRatio?: string;
+  resolution?: string;
+  width?: number;
+  height?: number;
+  model?: string;
+  seed?: number;
+  prefix?: string;
+  attempts?: string[];
+}): Promise<GeneratedImageResult> {
+  const nvidiaApiKey = getCleanNvidiaApiKey();
+  let nvidiaErrMsg: string | undefined;
+
+  if (nvidiaApiKey.length >= 8) {
+    try {
+      return await generateNvidiaImage({
+        prompt: options.prompt,
+        aspectRatio: options.aspectRatio,
+        resolution: options.resolution,
+        width: options.width,
+        height: options.height,
+        model: options.model,
+        seed: options.seed,
+        prefix: options.prefix,
+      });
+    } catch (err: unknown) {
+      nvidiaErrMsg = err instanceof Error ? err.message : String(err);
+      options.attempts?.push(
+        `nvidia-nim-keyframe: rejected/failed (${nvidiaErrMsg}) — falling back to HF Space black-forest-labs/FLUX.1-schnell`
+      );
+    }
+  }
+
+  const { width, height } = resolveNvidiaImageDimensions(
+    options.aspectRatio || '16:9',
+    options.resolution,
+    options.width,
+    options.height
+  );
+
+  try {
+    const hfImg = await generateImageViaHfFluxSchnell({
+      prompt: options.prompt,
+      width,
+      height,
+      seed: options.seed,
+      prefix: options.prefix || 'hf_kf',
+    });
+    options.attempts?.push('hf-image-space (black-forest-labs/FLUX.1-schnell): succeeded');
+    return hfImg;
+  } catch (hfErr: unknown) {
+    const hfMsg = hfErr instanceof Error ? hfErr.message : String(hfErr);
+    options.attempts?.push(`hf-image-space (black-forest-labs/FLUX.1-schnell): failed (${hfMsg})`);
+    if (nvidiaErrMsg) {
+      throw new Error(
+        `Keyframe generation failed on both NVIDIA NIM (${nvidiaErrMsg}) and HF FLUX.1-schnell (${hfMsg})`
+      );
+    }
+    throw new Error(`HF FLUX.1-schnell keyframe generation failed: ${hfMsg}`);
+  }
 }
 
 function sleepMs(ms: number): Promise<void> {
@@ -1650,15 +1797,17 @@ async function tryFalVideo(options: {
     }
   }
 
-  // Final Fal fallback: generate NVIDIA FLUX/Qwen keyframe and animate with fal-ai/wan-i2v
-  if (!options.keyframePath && env.nvidiaApiKey.length > 8) {
+  // Final Fal fallback: generate keyframe (NVIDIA NIM -> HF FLUX.1-schnell fallback) and animate with fal-ai/wan-i2v
+  if (!options.keyframePath) {
     try {
-      const img = await generateNvidiaImage({
+      const img = await generateKeyframeWithHfFallback({
         prompt: cleanPrompt,
         aspectRatio: options.aspectRatio,
+        resolution: options.resolution,
         model: options.imageModel,
         seed: options.seed,
         prefix: 'kf_fali2v',
+        attempts: options.attempts,
       });
       const dataUri = await fileToBase64DataUri(img.filePath, 1024);
       const modelId = env.falI2vModel || 'fal-ai/wan-i2v';
@@ -1975,26 +2124,25 @@ export async function generateVideoSegmentFromKeyframe(options: {
       outputPath: options.outputPath,
       outputPrefix,
       attempts,
-      ensureKeyframe:
-        env.nvidiaApiKey.length > 8
-          ? async () => {
-              if (kfPath && kfUrl) {
-                return { filePath: kfPath, url: kfUrl, model: kfModel };
-              }
-              const img = await generateNvidiaImage({
-                prompt: options.prompt,
-                aspectRatio: options.aspectRatio,
-                model: options.imageModel,
-                seed: options.seed,
-                prefix: 'kf_hf',
-              });
-              kfPath = img.filePath;
-              kfUrl = img.url;
-              kfBase64 = img.base64;
-              kfModel = img.model;
-              return { filePath: img.filePath, url: img.url, model: img.model };
-            }
-          : undefined,
+      ensureKeyframe: async () => {
+        if (kfPath && kfUrl) {
+          return { filePath: kfPath, url: kfUrl, model: kfModel };
+        }
+        const img = await generateKeyframeWithHfFallback({
+          prompt: options.prompt,
+          aspectRatio: options.aspectRatio,
+          resolution: options.resolution,
+          model: options.imageModel,
+          seed: options.seed,
+          prefix: 'kf_hf',
+          attempts,
+        });
+        kfPath = img.filePath;
+        kfUrl = img.url;
+        kfBase64 = img.base64;
+        kfModel = img.model;
+        return { filePath: img.filePath, url: img.url, model: img.model };
+      },
     });
     return {
       filePath: hfResult.filePath,
@@ -2030,112 +2178,136 @@ export async function generateVideoSegmentFromKeyframe(options: {
       ? options.allowStaticFallback
       : env.allowStaticFfmpegFallback;
 
-  if (env.nvidiaApiKey.length > 8) {
-    // Generate an NVIDIA FLUX/Qwen keyframe if we don't already have one
-    if (!kfPath) {
-      const img = await generateNvidiaImage({
-        prompt: options.prompt,
-        aspectRatio: options.aspectRatio,
-        model: options.imageModel,
-        seed: options.seed,
-        prefix: 'kf',
-      });
-      kfPath = img.filePath;
-      kfUrl = img.url;
-      kfBase64 = img.base64;
-      kfModel = img.model;
-    } else if (!kfBase64) {
-      const buf = await fsp.readFile(kfPath);
-      kfBase64 = buf.toString('base64');
-    }
-
-    const endpoint = `${env.nvidiaGenaiBaseUrl}/${videoModel}`;
-    try {
-      const payload: Record<string, unknown> = options.preferWorldModel
-        ? {
-            prompt: sanitizePrompt(options.prompt, 500),
-            image: `data:image/jpeg;base64,${kfBase64.slice(0, 240_000)}`,
-          }
-        : {
-            prompt: sanitizePrompt(options.prompt, 500),
-            image: `data:image/jpeg;base64,${kfBase64.slice(0, 240_000)}`,
-            seed: options.seed ?? Math.floor(Math.random() * 100000),
-          };
-
-      const resp = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${env.nvidiaApiKey}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(25_000),
-      });
-
-      if (resp.ok) {
-        const ct = resp.headers.get('content-type') || '';
-        if (ct.includes('video/mp4')) {
-          const buf = Buffer.from(await resp.arrayBuffer());
-          const saved = await saveBase64ToOutput(
-            `data:video/mp4;base64,${buf.toString('base64')}`,
-            `${outputPrefix}_hosted`,
-            'mp4'
-          );
-          recordNvidiaHostedVideoStatus('active');
-          attempts.push(`nvidia-hosted-video (${videoModel}): succeeded`);
-          return await finalizeDiffusionVideo({
-            rawVideoPath: saved.filePath,
-            renderBackend: 'nvidia-hosted-video',
-            videoModelAttempted: videoModel,
-            keyframeModel: kfModel,
-            existingThumbPath: kfPath,
-            existingThumbUrl: kfUrl,
-            restyle: options.restyle,
-            audioCue: options.audioCue,
-            audioPath: options.audioPath,
-            outputPrefix,
-            providerAttempts: attempts,
+  const nvidiaApiKey = getCleanNvidiaApiKey();
+  if (nvidiaApiKey.length > 8) {
+    if (isNvidiaHostedVideoUnavailable()) {
+      attempts.push(
+        `nvidia-hosted-video (${videoModel}): skipped (endpoint previously unavailable on account)`
+      );
+    } else {
+      let hasKeyframeReady = Boolean(kfPath);
+      if (!kfPath) {
+        try {
+          const img = await generateKeyframeWithHfFallback({
+            prompt: options.prompt,
+            aspectRatio: options.aspectRatio,
+            resolution: options.resolution,
+            model: options.imageModel,
+            seed: options.seed,
+            prefix: 'kf',
+            attempts,
           });
-        } else {
-          const json = (await resp.json()) as Record<string, unknown>;
-          const videoB64 = (json.video as string) || (json.mp4 as string);
-          if (typeof videoB64 === 'string' && videoB64.length > 500) {
-            const saved = await saveBase64ToOutput(
-              videoB64.startsWith('data:') ? videoB64 : `data:video/mp4;base64,${videoB64}`,
-              `${outputPrefix}_hosted`,
-              'mp4'
-            );
-            recordNvidiaHostedVideoStatus('active');
-            attempts.push(`nvidia-hosted-video (${videoModel}): succeeded`);
-            return await finalizeDiffusionVideo({
-              rawVideoPath: saved.filePath,
-              renderBackend: 'nvidia-hosted-video',
-              videoModelAttempted: videoModel,
-              keyframeModel: kfModel,
-              existingThumbPath: kfPath,
-              existingThumbUrl: kfUrl,
-              restyle: options.restyle,
-              audioCue: options.audioCue,
-              audioPath: options.audioPath,
-              outputPrefix,
-              providerAttempts: attempts,
-            });
-          }
-          recordNvidiaHostedVideoStatus('unavailable', 'non-video payload');
-          attempts.push(`nvidia-hosted-video (${videoModel}): returned non-video payload`);
+          kfPath = img.filePath;
+          kfUrl = img.url;
+          kfBase64 = img.base64;
+          kfModel = img.model;
+          hasKeyframeReady = true;
+        } catch (kfErr: unknown) {
+          attempts.push(
+            `nvidia-hosted-video (${videoModel}): skipped (keyframe synthesis unavailable: ${
+              kfErr instanceof Error ? kfErr.message : String(kfErr)
+            })`
+          );
         }
-      } else {
-        const detail = extractErrorDetail(await resp.text());
-        recordNvidiaHostedVideoStatus('unavailable', `HTTP ${resp.status}`);
-        attempts.push(
-          `nvidia-hosted-video (${videoModel}): HTTP ${resp.status}${detail ? ` (${detail})` : ''}`
-        );
+      } else if (!kfBase64) {
+        try {
+          const buf = await fsp.readFile(kfPath);
+          kfBase64 = buf.toString('base64');
+        } catch {
+          hasKeyframeReady = false;
+        }
       }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'network error';
-      recordNvidiaHostedVideoStatus('unavailable', msg);
-      attempts.push(`nvidia-hosted-video (${videoModel}): unavailable (${msg})`);
+
+      if (hasKeyframeReady && kfBase64) {
+        const endpoint = `${env.nvidiaGenaiBaseUrl}/${videoModel}`;
+        try {
+          const payload: Record<string, unknown> = options.preferWorldModel
+            ? {
+                prompt: sanitizePrompt(options.prompt, 500),
+                image: `data:image/jpeg;base64,${kfBase64.slice(0, 240_000)}`,
+              }
+            : {
+                prompt: sanitizePrompt(options.prompt, 500),
+                image: `data:image/jpeg;base64,${kfBase64.slice(0, 240_000)}`,
+                seed: options.seed ?? Math.floor(Math.random() * 100000),
+              };
+
+          const resp = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${nvidiaApiKey}`,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(25_000),
+          });
+
+          if (resp.ok) {
+            const ct = resp.headers.get('content-type') || '';
+            if (ct.includes('video/mp4')) {
+              const buf = Buffer.from(await resp.arrayBuffer());
+              const saved = await saveBase64ToOutput(
+                `data:video/mp4;base64,${buf.toString('base64')}`,
+                `${outputPrefix}_hosted`,
+                'mp4'
+              );
+              recordNvidiaHostedVideoStatus('active');
+              attempts.push(`nvidia-hosted-video (${videoModel}): succeeded`);
+              return await finalizeDiffusionVideo({
+                rawVideoPath: saved.filePath,
+                renderBackend: 'nvidia-hosted-video',
+                videoModelAttempted: videoModel,
+                keyframeModel: kfModel,
+                existingThumbPath: kfPath,
+                existingThumbUrl: kfUrl,
+                restyle: options.restyle,
+                audioCue: options.audioCue,
+                audioPath: options.audioPath,
+                outputPrefix,
+                providerAttempts: attempts,
+              });
+            } else {
+              const json = (await resp.json()) as Record<string, unknown>;
+              const videoB64 = (json.video as string) || (json.mp4 as string);
+              if (typeof videoB64 === 'string' && videoB64.length > 500) {
+                const saved = await saveBase64ToOutput(
+                  videoB64.startsWith('data:') ? videoB64 : `data:video/mp4;base64,${videoB64}`,
+                  `${outputPrefix}_hosted`,
+                  'mp4'
+                );
+                recordNvidiaHostedVideoStatus('active');
+                attempts.push(`nvidia-hosted-video (${videoModel}): succeeded`);
+                return await finalizeDiffusionVideo({
+                  rawVideoPath: saved.filePath,
+                  renderBackend: 'nvidia-hosted-video',
+                  videoModelAttempted: videoModel,
+                  keyframeModel: kfModel,
+                  existingThumbPath: kfPath,
+                  existingThumbUrl: kfUrl,
+                  restyle: options.restyle,
+                  audioCue: options.audioCue,
+                  audioPath: options.audioPath,
+                  outputPrefix,
+                  providerAttempts: attempts,
+                });
+              }
+              recordNvidiaHostedVideoStatus('unavailable', 'non-video payload');
+              attempts.push(`nvidia-hosted-video (${videoModel}): returned non-video payload`);
+            }
+          } else {
+            const detail = extractErrorDetail(await resp.text());
+            recordNvidiaHostedVideoStatus('unavailable', `HTTP ${resp.status}`);
+            attempts.push(
+              `nvidia-hosted-video (${videoModel}): HTTP ${resp.status}${detail ? ` (${detail})` : ''}`
+            );
+          }
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : 'network error';
+          recordNvidiaHostedVideoStatus('unavailable', msg);
+          attempts.push(`nvidia-hosted-video (${videoModel}): unavailable (${msg})`);
+        }
+      }
     }
   } else {
     attempts.push('nvidia-hosted-video: unconfigured (NVIDIA_API_KEY not set)');
@@ -2151,13 +2323,14 @@ export async function generateVideoSegmentFromKeyframe(options: {
 
   // Explicit Storyboard / Ken Burns Preview Mode fallback
   if (!kfPath) {
-    requireApiKey();
-    const img = await generateNvidiaImage({
+    const img = await generateKeyframeWithHfFallback({
       prompt: options.prompt,
       aspectRatio: options.aspectRatio,
+      resolution: options.resolution,
       model: options.imageModel,
       seed: options.seed,
       prefix: 'kf_sb',
+      attempts,
     });
     kfPath = img.filePath;
     kfUrl = img.url;

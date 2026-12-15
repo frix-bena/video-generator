@@ -37,6 +37,7 @@ import {
   type ReferenceAttachment,
   analyzeReferencesWithSuperVL,
   chatWithCoDirector,
+  generateKeyframeWithHfFallback,
   generateNvidiaImage,
   generateVideoSegmentFromKeyframe,
   planDirectorShots,
@@ -776,12 +777,13 @@ export function createApiV2Router(): express.Router {
           instruction: `Describe the exact visual midpoint frame smoothly bridging the Start Frame into the End Frame. Direction: ${prompt}`,
         });
 
-        const midImage = await generateNvidiaImage({
+        const midImage = await generateKeyframeWithHfFallback({
           prompt: sanitizePrompt(
             `Cinematic transitional midpoint frame bridging smoothly: ${prompt}. ${vl.summary}`,
             740
           ),
           aspectRatio,
+          resolution,
           prefix: 'fl_mid',
         });
 
@@ -1230,10 +1232,11 @@ export function createApiV2Router(): express.Router {
           instruction: `Describe the background environment, lighting, colors, and textures for wide outpaint extension: ${prompt}`,
         });
 
-        report(52, 'Synthesizing matching wide outpaint backdrop via NVIDIA NIM...');
-        const backdrop = await generateNvidiaImage({
+        report(52, 'Synthesizing matching wide outpaint backdrop...');
+        const backdrop = await generateKeyframeWithHfFallback({
           prompt: sanitizePrompt(`Wide seamless environment outpaint backdrop matching scene: ${vl.summary}. ${prompt}`, 740),
           aspectRatio,
+          resolution,
           prefix: 'expand_bg',
         });
 
@@ -1303,11 +1306,12 @@ export function createApiV2Router(): express.Router {
           instruction: `Describe the exact lighting, perspective, and color palette of this scene so the modified region ("${prompt}") blends naturally.`,
         });
 
-        report(58, 'Generating inpaint replacement texture via NVIDIA NIM...');
+        report(58, 'Generating inpaint replacement texture...');
         const aspect = info.height > info.width ? '9:16' : '16:9';
-        const replacement = await generateNvidiaImage({
+        const replacement = await generateKeyframeWithHfFallback({
           prompt: sanitizePrompt(`${prompt}. Matching scene lighting and camera lens: ${vl.summary}`, 740),
           aspectRatio: aspect,
+          resolution: info.height >= 1080 ? '1080p' : info.height <= 544 ? '540p' : '720p',
           prefix: 'mod_rep',
         });
 
@@ -1420,10 +1424,11 @@ export function createApiV2Router(): express.Router {
         });
 
         const aspect = info.height > info.width ? '9:16' : '16:9';
-        report(52, 'Synthesizing lighting-matched swapped scene via NVIDIA NIM...');
-        const swappedImg = await generateNvidiaImage({
+        report(52, 'Synthesizing lighting-matched swapped scene...');
+        const swappedImg = await generateKeyframeWithHfFallback({
           prompt: sanitizePrompt(`${prompt}. ${vl.summary}`, 750),
           aspectRatio: aspect,
+          resolution: info.height >= 1080 ? '1080p' : info.height <= 544 ? '540p' : '720p',
           prefix: 'swap_kf',
         });
 
@@ -2158,6 +2163,9 @@ export function createApiV2Router(): express.Router {
     const tpl = templateId ? IMAGE_TEMPLATES.find((t) => t.id === templateId) : undefined;
     const finalPrompt = tpl ? tpl.promptTemplate.replace('{{prompt}}', rawPrompt) : rawPrompt;
     const aspectRatio = String(body.aspectRatio || tpl?.aspectRatio || '16:9');
+    const resolution = body.resolution ? String(body.resolution) : undefined;
+    const width = body.width !== undefined ? Number(body.width) : undefined;
+    const height = body.height !== undefined ? Number(body.height) : undefined;
     const model = body.model ? String(body.model) : undefined;
     const batchCount = Math.max(1, Number(body.batchCount ?? body.batch) || 1);
     const seedBase = body.seed !== undefined ? Number(body.seed) : undefined;
@@ -2168,7 +2176,7 @@ export function createApiV2Router(): express.Router {
       prompt: finalPrompt,
       model: model || 'flux.2-klein-4b',
       webhookUrl: body.webhookUrl ? String(body.webhookUrl) : undefined,
-      metadata: { aspectRatio, batchCount, templateId },
+      metadata: { aspectRatio, resolution, batchCount, templateId },
     });
 
     const finalJob = await jobManager.runJob(
@@ -2182,6 +2190,9 @@ export function createApiV2Router(): express.Router {
           const img = await generateNvidiaImage({
             prompt: finalPrompt,
             aspectRatio,
+            resolution,
+            width: Number.isFinite(width) ? width : undefined,
+            height: Number.isFinite(height) ? height : undefined,
             model,
             seed: seedBase !== undefined ? seedBase + i : undefined,
             prefix: 'cinegen_img',

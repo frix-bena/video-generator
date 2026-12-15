@@ -15,8 +15,7 @@ type EditOp = 'upscale-4k' | 'magic-eraser' | 'remove-bg' | 'replace-bg' | 'reli
 const IMAGE_MODELS = [
   { id: 'black-forest-labs/flux.2-klein-4b', label: 'FLUX.2 Klein 4B (4-step fast)' },
   { id: 'black-forest-labs/flux-3-image-klein', label: 'FLUX.3 Image Klein' },
-  { id: 'qwen/qwen-image', label: 'Qwen-Image' },
-  { id: 'black-forest-labs/flux.1-schnell', label: 'FLUX.1 Schnell' },
+  { id: 'black-forest-labs/flux.1-dev', label: 'FLUX.1 Dev' },
 ];
 
 const IMAGE_TEMPLATES = [
@@ -205,7 +204,7 @@ export const ImageStudio: React.FC = () => {
       <div>
         <h1 className="cg-h1">AI Image Studio &amp; 4K Edit Suite</h1>
         <div className="cg-muted">
-          FLUX.2 Klein 4B, FLUX.3, Qwen-Image, Image Templates (Character Sheet, Storyboard Grid, Product Mockup), Brush Magic Eraser, BG Remove/Replace, Relight &amp; 6 Style Transfers.
+          FLUX.2 Klein 4B, FLUX.3 Image Klein, FLUX.1 Dev, Image Templates (Character Sheet, Storyboard Grid, Product Mockup), Brush Magic Eraser, BG Remove/Replace, Relight &amp; 6 Style Transfers.
         </div>
       </div>
 

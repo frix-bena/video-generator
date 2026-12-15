@@ -43,8 +43,7 @@ const STUDIO_VIDEO_MODELS = [
 const IMAGE_BACKENDS = [
   { id: 'black-forest-labs/flux.2-klein-4b', label: 'FLUX.2 Klein 4B (Default)' },
   { id: 'black-forest-labs/flux-3-image-klein', label: 'FLUX.3 Image Klein' },
-  { id: 'qwen/qwen-image', label: 'Qwen-Image' },
-  { id: 'black-forest-labs/flux.1-schnell', label: 'FLUX.1 Schnell' },
+  { id: 'black-forest-labs/flux.1-dev', label: 'FLUX.1 Dev' },
 ];
 
 const ASPECT_RATIOS = ['16:9', '9:16', '4:3', '3:4', '1:1', '2:3', '3:2', '21:9'];

@@ -7,7 +7,7 @@ import {
 } from './ffmpegStudio.ts';
 import {
   analyzeReferencesWithSuperVL,
-  generateNvidiaImage,
+  generateKeyframeWithHfFallback,
   generateVideoSegmentFromKeyframe,
   sanitizePrompt,
 } from './nvidiaClient.ts';
@@ -108,12 +108,13 @@ class WorldR2Engine {
         // Continue with user prompt
       }
     } else {
-      const img = await generateNvidiaImage({
+      const img = await generateKeyframeWithHfFallback({
         prompt: sanitizePrompt(
           `First-person interactive 3D world view, rich spatial depth, photorealistic real-time simulation: ${params.prompt}`,
           720
         ),
         aspectRatio,
+        resolution,
         prefix: 'r2_frame0',
       });
       initFramePath = img.filePath;
@@ -196,9 +197,10 @@ class WorldR2Engine {
       720
     );
 
-    const frame = await generateNvidiaImage({
+    const frame = await generateKeyframeWithHfFallback({
       prompt: nextPrompt,
       aspectRatio: session.aspectRatio,
+      resolution: session.resolution,
       prefix: `r2_${session.sessionId}_f${stepIndex}`,
     });
 

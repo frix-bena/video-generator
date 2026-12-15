@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { Client, handle_file } from '@gradio/client';
-import { getEnv } from '../config/env.ts';
+import { cleanEnvKey, getEnv, snapNvidiaImageDimension } from '../config/env.ts';
 import {
   type SpeedMode,
   type VideoRestyleKey,
@@ -794,11 +794,12 @@ export async function generateVideoViaHfSpaces(
   options: HfSpacesVideoOptions
 ): Promise<HfSpacesVideoResult> {
   const env = getEnv();
-  const hfToken = env.hfToken?.trim() || '';
+  const hfToken = cleanEnvKey(env.hfToken);
   const attempts = options.attempts ?? [];
   const outputPrefix = options.outputPrefix || 'hf_zerogpu';
   const speedMode: SpeedMode = options.speedMode === 'quality' ? 'quality' : 'turbo';
 
+  const callerProvidedKeyframe = Boolean(options.keyframePath && fs.existsSync(options.keyframePath));
   let keyframePath = options.keyframePath;
   let keyframeUrl = options.keyframeUrl;
   let keyframeModel = options.keyframeModel || 'hf-zerogpu-native';
@@ -821,7 +822,10 @@ export async function generateVideoViaHfSpaces(
       continue;
     }
 
-    let localImageForSpace = keyframePath;
+    // For native Text-to-Video Spaces (LTX-2-3, ltx-video-distilled, Wan-AI/Wan2.1),
+    // always send the text prompt straight to T2V when no source keyframe was provided by the caller.
+    let localImageForSpace =
+      candidate.requiresImage || callerProvidedKeyframe ? keyframePath : undefined;
 
     if (candidate.requiresImage && !localImageForSpace) {
       if (options.ensureKeyframe) {
@@ -1048,4 +1052,162 @@ export async function generateVideoViaHfSpaces(
       ? `All Hugging Face ZeroGPU Spaces failed (${errors.join(' | ')}). Try a shorter clip, or connect Colab COMFYUI_URL, FAL_KEY, or REPLICATE_API_TOKEN in "Backends & Keys".`
       : `All Hugging Face ZeroGPU Spaces failed (${errors.join(' | ')}). You can add a free HF_TOKEN or connect a Colab COMFYUI_URL, FAL_KEY, or REPLICATE_API_TOKEN in "Backends & Keys".`
   );
+}
+
+function extractGradioImageLocation(payload: unknown): { url?: string; localPath?: string } | null {
+  if (!payload) return null;
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim();
+    if (/^https?:\/\//i.test(trimmed)) return { url: trimmed };
+    if (/\.(png|jpe?g|webp)$/i.test(trimmed) && fs.existsSync(trimmed)) {
+      return { localPath: trimmed };
+    }
+    return null;
+  }
+  if (Array.isArray(payload)) {
+    for (const item of payload) {
+      const found = extractGradioImageLocation(item);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (typeof payload === 'object') {
+    const obj = payload as Record<string, unknown>;
+    if (typeof obj.url === 'string' && /^https?:\/\//i.test(obj.url)) {
+      return { url: obj.url };
+    }
+    if (typeof obj.path === 'string') {
+      if (/^https?:\/\//i.test(obj.path)) return { url: obj.path };
+      if (fs.existsSync(obj.path)) return { localPath: obj.path };
+    }
+    for (const val of Object.values(obj)) {
+      if (val && typeof val === 'object') {
+        const deep = extractGradioImageLocation(val);
+        if (deep) return deep;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Free Hugging Face image Space fallback (black-forest-labs/FLUX.1-schnell via @gradio/client).
+ * Used when an I2V fallback needs a starting keyframe and NVIDIA NIM rejects or safety-filters the prompt.
+ */
+export async function generateImageViaHfFluxSchnell(options: {
+  prompt: string;
+  width: number;
+  height: number;
+  seed?: number;
+  prefix?: string;
+}): Promise<{
+  filePath: string;
+  url: string;
+  mimeType: string;
+  base64: string;
+  model: string;
+  width: number;
+  height: number;
+  sanitizedPrompt: string;
+}> {
+  const env = getEnv();
+  const hfToken = cleanEnvKey(env.hfToken);
+  const spaceId = 'black-forest-labs/FLUX.1-schnell';
+  const cleanPrompt = options.prompt.replace(/data:/gi, '').replace(/\s+/g, ' ').trim().slice(0, 780);
+  const width = snapNvidiaImageDimension(options.width);
+  const height = snapNvidiaImageDimension(options.height);
+  const hasSeed = typeof options.seed === 'number' && Number.isFinite(options.seed);
+  const seed = hasSeed ? Math.abs(Math.floor(options.seed!)) % 2_147_483_647 : 0;
+
+  let client: Client | null = null;
+  try {
+    const connectOpts =
+      hfToken && hfToken.startsWith('hf_') ? { token: hfToken as `hf_${string}` } : undefined;
+    client = await withTimeout(
+      Client.connect(spaceId, connectOpts),
+      25_000,
+      `Connect ${spaceId}`
+    );
+
+    const prediction = (await withTimeout(
+      client.predict('/infer', {
+        prompt: cleanPrompt,
+        seed,
+        randomize_seed: !hasSeed,
+        width,
+        height,
+        num_inference_steps: 4,
+      }),
+      90_000,
+      `Predict ${spaceId}/infer`
+    )) as { data?: unknown };
+
+    const loc = extractGradioImageLocation(prediction?.data);
+    if (!loc) {
+      throw new Error(`${spaceId}/infer returned no downloadable image URL or file path`);
+    }
+
+    let imgBuf: Buffer;
+    let ext = 'png';
+    let mimeType = 'image/png';
+
+    if (loc.localPath && fs.existsSync(loc.localPath)) {
+      imgBuf = await fsp.readFile(loc.localPath);
+      const rawExt = path.extname(loc.localPath).toLowerCase();
+      if (rawExt === '.jpg' || rawExt === '.jpeg') {
+        ext = 'jpg';
+        mimeType = 'image/jpeg';
+      } else if (rawExt === '.webp') {
+        ext = 'webp';
+        mimeType = 'image/webp';
+      }
+    } else if (loc.url) {
+      const headers: Record<string, string> = {};
+      if (hfToken && /hf\.space|huggingface\.co/i.test(loc.url)) {
+        headers.Authorization = `Bearer ${hfToken}`;
+      }
+      const resp = await fetch(loc.url, {
+        headers,
+        signal: AbortSignal.timeout(45_000),
+      });
+      if (!resp.ok) {
+        throw new Error(`Failed to download HF FLUX.1-schnell image (${resp.status}) from ${loc.url}`);
+      }
+      const ct = (resp.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('jpeg') || ct.includes('jpg') || /\.jpe?g($|\?)/i.test(loc.url)) {
+        ext = 'jpg';
+        mimeType = 'image/jpeg';
+      } else if (ct.includes('webp') || /\.webp($|\?)/i.test(loc.url)) {
+        ext = 'webp';
+        mimeType = 'image/webp';
+      }
+      imgBuf = Buffer.from(await resp.arrayBuffer());
+    } else {
+      throw new Error(`${spaceId}/infer returned an empty image location`);
+    }
+
+    if (imgBuf.length < 256) {
+      throw new Error(`${spaceId}/infer returned an unexpectedly small image (${imgBuf.length} bytes)`);
+    }
+
+    const out = makeOutputPath(options.prefix || 'hf_flux_kf', ext);
+    await fsp.writeFile(out.filePath, imgBuf);
+
+    return {
+      filePath: out.filePath,
+      url: out.url,
+      mimeType,
+      base64: imgBuf.toString('base64'),
+      model: `hf:${spaceId}`,
+      width,
+      height,
+      sanitizedPrompt: cleanPrompt,
+    };
+  } finally {
+    try {
+      client?.close();
+    } catch {
+      // Ignore close errors
+    }
+  }
 }

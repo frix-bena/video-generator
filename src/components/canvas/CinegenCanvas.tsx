@@ -74,7 +74,7 @@ const DEFAULT_NODES: GraphNode[] = [
     x: 340,
     y: 250,
     data: {
-      models: ['black-forest-labs/flux.2-klein-4b', 'black-forest-labs/flux.1-schnell'],
+      models: ['black-forest-labs/flux.2-klein-4b', 'black-forest-labs/flux-3-image-klein'],
       aspectRatio: '16:9',
     },
   },
@@ -140,7 +140,7 @@ export const CinegenCanvas: React.FC = () => {
       'motion-control': { label: 'Motion Control', data: { camera: '360-orbit', motionStrength: 0.8 } },
       'model-arena': {
         label: 'Model Arena',
-        data: { models: ['black-forest-labs/flux.2-klein-4b', 'black-forest-labs/flux.1-schnell'], aspectRatio: '16:9' },
+        data: { models: ['black-forest-labs/flux.2-klein-4b', 'black-forest-labs/flux-3-image-klein'], aspectRatio: '16:9' },
       },
       'batch-queue': { label: 'Batch Queue', data: { batchCount: 2, aspectRatio: '16:9', resolution: '720p', durationSec: 4 } },
       'edit-upscale': { label: 'Edit / 4K Upscale', data: { operation: 'upscale-4k' } },
