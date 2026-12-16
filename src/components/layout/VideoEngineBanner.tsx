@@ -26,6 +26,7 @@ export const VideoEngineBadgePill: React.FC<{ engine?: string; style?: React.CSS
   if (!normalized) return null;
   const isStoryboard = isStoryboardBadge(normalized);
   const isRealDiffusion = [
+    'modal-ltx-video',
     'ltx-2-3',
     'ltx-video-distilled',
     'wan-2.2-fast',
@@ -106,14 +107,14 @@ export const VideoEngineBanner: React.FC<{
                 <>
                   Your active <code>HF_TOKEN</code> has reached its current ZeroGPU quota. Try a
                   shorter clip, wait for the quota reset, upgrade to Hugging Face PRO, or connect
-                  Colab <code>COMFYUI_URL</code>, <code>FAL_KEY</code>, or{' '}
+                  Colab <code>COMFYUI_URL</code>, <code>MODAL_VIDEO_URL</code>, <code>FAL_KEY</code>, or{' '}
                   <code>REPLICATE_API_TOKEN</code> in <strong>Backends &amp; Keys</strong> (live, no
                   restart required).
                 </>
               ) : (
                 <>
                   Add a free <code>HF_TOKEN</code> or paste a free Google Colab T4{' '}
-                  <code>COMFYUI_URL</code>, <code>FAL_KEY</code>, or{' '}
+                  <code>COMFYUI_URL</code>, <code>MODAL_VIDEO_URL</code>, <code>FAL_KEY</code>, or{' '}
                   <code>REPLICATE_API_TOKEN</code> in <strong>Backends &amp; Keys</strong> (live, no
                   restart required).
                 </>
@@ -121,7 +122,7 @@ export const VideoEngineBanner: React.FC<{
             ) : (
               <>
                 Real video motion requires an active video diffusion backend (connect{' '}
-                <code>COMFYUI_URL</code>, <code>HF_TOKEN</code>, <code>FAL_KEY</code>, or{' '}
+                <code>COMFYUI_URL</code>, <code>MODAL_VIDEO_URL</code>, <code>HF_TOKEN</code>, <code>FAL_KEY</code>, or{' '}
                 <code>REPLICATE_API_TOKEN</code> in <strong>Backends &amp; Keys</strong>, or enable
                 Storyboard Preview Mode).
               </>

@@ -24,12 +24,14 @@ export const BackendsModal: React.FC = () => {
   const providersList = vd?.providers || [];
 
   const comfyEntry = providersList.find((p) => p.provider === 'comfyui');
+  const modalEntry = providersList.find((p) => p.provider === 'modal');
   const falEntry = providersList.find((p) => p.provider === 'fal');
   const repEntry = providersList.find((p) => p.provider === 'replicate');
   const hfEntry = providersList.find((p) => p.provider === 'hf-spaces-free');
   const nvidiaConfigured = Boolean(store.providers?.nvidia.configured);
 
   const [comfyuiUrl, setComfyuiUrl] = useState(comfyEntry?.endpoint || '');
+  const [modalVideoUrl, setModalVideoUrl] = useState(modalEntry?.endpoint || '');
   const [hfToken, setHfToken] = useState('');
   const [falKey, setFalKey] = useState('');
   const [replicateToken, setReplicateToken] = useState('');
@@ -40,6 +42,10 @@ export const BackendsModal: React.FC = () => {
   useEffect(() => {
     setComfyuiUrl(comfyEntry?.endpoint || '');
   }, [comfyEntry?.endpoint]);
+
+  useEffect(() => {
+    setModalVideoUrl(modalEntry?.endpoint || '');
+  }, [modalEntry?.endpoint]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -58,11 +64,13 @@ export const BackendsModal: React.FC = () => {
     try {
       const payload: {
         comfyuiUrl?: string;
+        modalVideoUrl?: string;
         hfToken?: string;
         falKey?: string;
         replicateToken?: string;
       } = {
         comfyuiUrl: comfyuiUrl.trim(),
+        modalVideoUrl: modalVideoUrl.trim(),
       };
       if (hfToken.trim()) payload.hfToken = hfToken.trim();
       if (falKey.trim()) payload.falKey = falKey.trim();
@@ -74,11 +82,16 @@ export const BackendsModal: React.FC = () => {
       setReplicateToken('');
 
       const newComfy = updated.videoDiffusion?.providers.find((p) => p.provider === 'comfyui');
+      const newModal = updated.videoDiffusion?.providers.find((p) => p.provider === 'modal');
       const statusDetail =
         comfyuiUrl.trim() && newComfy
           ? newComfy.active
             ? `Connected live to ComfyUI (${newComfy.endpoint}).`
             : `Saved COMFYUI_URL, but /system_stats did not answer yet — verify the tunnel is running.`
+          : modalVideoUrl.trim() && newModal?.active
+          ? `Connected live to Modal Serverless L4 (${newModal.endpoint}) — active engine: ${
+              updated.videoDiffusion?.primaryEngine || 'modal-ltx-video'
+            }.`
           : `Saved live (${updated.updatedKeys.join(', ') || 'refreshed'}) — active engine: ${
               updated.videoDiffusion?.primaryEngine || 'ltx-2-3'
             }.`;
@@ -106,15 +119,6 @@ export const BackendsModal: React.FC = () => {
 
   const statusRows = [
     {
-      id: 'hf-spaces-free',
-      name: 'ZeroGPU Free (LTX/Wan)',
-      active: Boolean(hfEntry?.active ?? true),
-      badge: hfEntry?.keyPreview && hfEntry.keyPreview !== 'free-anonymous'
-        ? `Active (${hfEntry.keyPreview})`
-        : 'Active (Free Zero-Key)',
-      detail: hfEntry?.note || 'Instant T2V + I2V via Lightricks LTX-Video & Wan 2.1 Spaces.',
-    },
-    {
       id: 'comfyui',
       name: 'ComfyUI (Local/Colab)',
       active: Boolean(comfyEntry?.active),
@@ -126,18 +130,36 @@ export const BackendsModal: React.FC = () => {
       detail: comfyEntry?.note || 'Connect local GPU or free Google Colab T4 notebook.',
     },
     {
+      id: 'modal',
+      name: 'Modal Serverless GPU (LTX-Video L4)',
+      active: Boolean(modalEntry?.active),
+      badge: modalEntry?.active ? 'Active (P2)' : 'Optional (P2)',
+      detail:
+        modalEntry?.note ||
+        'Deploy modal/cinegen_video_api.py for dedicated L4 T2V + I2V with 60s idle scaledown.',
+    },
+    {
       id: 'fal',
       name: 'Fal.ai',
       active: Boolean(falEntry?.active),
-      badge: falEntry?.active ? `Active (${falEntry.keyPreview})` : 'Optional (P2)',
+      badge: falEntry?.active ? `Active (${falEntry.keyPreview})` : 'Optional (P3)',
       detail: falEntry?.note || 'Wan 2.1 / Kling v1.6 cloud diffusion.',
     },
     {
       id: 'replicate',
       name: 'Replicate',
       active: Boolean(repEntry?.active),
-      badge: repEntry?.active ? `Active (${repEntry.keyPreview})` : 'Optional (P3)',
+      badge: repEntry?.active ? `Active (${repEntry.keyPreview})` : 'Optional (P4)',
       detail: repEntry?.note || 'Wan 2.1 / Minimax Video-01 cloud diffusion.',
+    },
+    {
+      id: 'hf-spaces-free',
+      name: 'ZeroGPU Free (LTX/Wan)',
+      active: Boolean(hfEntry?.active ?? true),
+      badge: hfEntry?.keyPreview && hfEntry.keyPreview !== 'free-anonymous'
+        ? `Fallback (${hfEntry.keyPreview})`
+        : 'Fallback (Free Zero-Key)',
+      detail: hfEntry?.note || 'Instant T2V + I2V via Lightricks LTX-Video & Wan 2.1 Spaces.',
     },
     {
       id: 'nvidia',
@@ -301,6 +323,20 @@ export const BackendsModal: React.FC = () => {
             </div>
 
             <div className="cg-field">
+              <label className="cg-label" htmlFor="cg-modal-url">
+                MODAL_VIDEO_URL (Priority 2 — Serverless L4 LTX-Video)
+              </label>
+              <input
+                id="cg-modal-url"
+                type="url"
+                className="cg-input cg-mono"
+                value={modalVideoUrl}
+                onChange={(e) => setModalVideoUrl(e.target.value)}
+                placeholder="https://<workspace>--cinegen-video-api-cinegenvideoengine-generate.modal.run"
+              />
+            </div>
+
+            <div className="cg-field">
               <label className="cg-label" htmlFor="cg-hf-token">
                 HF_TOKEN (Optional — Expands Free ZeroGPU Daily Quota)
               </label>
@@ -321,7 +357,7 @@ export const BackendsModal: React.FC = () => {
             <div className="cg-grid-equal" style={{ gap: 10 }}>
               <div className="cg-field">
                 <label className="cg-label" htmlFor="cg-fal-key">
-                  FAL_KEY (Optional — P2)
+                  FAL_KEY (Optional — P3)
                 </label>
                 <input
                   id="cg-fal-key"
@@ -339,7 +375,7 @@ export const BackendsModal: React.FC = () => {
 
               <div className="cg-field">
                 <label className="cg-label" htmlFor="cg-rep-token">
-                  REPLICATE_API_TOKEN (Optional — P3)
+                  REPLICATE_API_TOKEN (Optional — P4)
                 </label>
                 <input
                   id="cg-rep-token"

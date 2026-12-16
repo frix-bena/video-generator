@@ -46,8 +46,8 @@ export interface StudioJob {
 }
 
 export interface VideoDiffusionProviderClient {
-  priority: 1 | 2 | 3 | 4 | 5;
-  provider: 'comfyui' | 'fal' | 'replicate' | 'hf-spaces-free' | 'nvidia-hosted';
+  priority: 1 | 2 | 3 | 4 | 5 | 6;
+  provider: 'comfyui' | 'modal' | 'fal' | 'replicate' | 'hf-spaces-free' | 'nvidia-hosted';
   engineBadge: string;
   label: string;
   status: 'active' | 'unreachable' | 'unconfigured' | 'account-gated';
@@ -216,6 +216,7 @@ export function setBackendsModalOpen(open: boolean) {
 
 export async function saveBackendSettings(payload: {
   comfyuiUrl?: string;
+  modalVideoUrl?: string;
   hfToken?: string;
   falKey?: string;
   replicateToken?: string;

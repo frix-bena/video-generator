@@ -7,6 +7,7 @@ dotenv.config();
 
 export interface RuntimeBackendSettings {
   comfyuiUrl?: string;
+  modalVideoUrl?: string;
   hfToken?: string;
   falKey?: string;
   replicateToken?: string;
@@ -14,10 +15,11 @@ export interface RuntimeBackendSettings {
 
 const RUNTIME_BACKEND_FIELD_MAP: ReadonlyArray<{
   field: keyof RuntimeBackendSettings;
-  envKey: 'COMFYUI_URL' | 'HF_TOKEN' | 'FAL_KEY' | 'REPLICATE_API_TOKEN';
+  envKey: 'COMFYUI_URL' | 'MODAL_VIDEO_URL' | 'HF_TOKEN' | 'FAL_KEY' | 'REPLICATE_API_TOKEN';
   stripTrailingSlashes?: boolean;
 }> = [
   { field: 'comfyuiUrl', envKey: 'COMFYUI_URL', stripTrailingSlashes: true },
+  { field: 'modalVideoUrl', envKey: 'MODAL_VIDEO_URL', stripTrailingSlashes: true },
   { field: 'hfToken', envKey: 'HF_TOKEN' },
   { field: 'falKey', envKey: 'FAL_KEY' },
   { field: 'replicateToken', envKey: 'REPLICATE_API_TOKEN' },
@@ -82,6 +84,7 @@ export function loadRuntimeBackendsConfig(): void {
  */
 export function saveRuntimeBackendsConfig(updates: {
   comfyuiUrl?: unknown;
+  modalVideoUrl?: unknown;
   hfToken?: unknown;
   falKey?: unknown;
   replicateToken?: unknown;
@@ -145,6 +148,7 @@ export interface EnvConfig {
   nvidiaWorldModel: string;
   comfyuiUrl: string;
   comfyuiVideoWorkflow: 'wan2.1' | 'ltx-video';
+  modalVideoUrl: string;
   hfToken: string;
   falKey: string;
   falT2vModel: string;
@@ -234,6 +238,7 @@ export function getEnv(): EnvConfig {
     nvidiaWorldModel: cleanModel(process.env.NVIDIA_WORLD_MODEL, 'nvidia/cosmos-1_0-diffusion-7b'),
     comfyuiUrl: cleanEnvKey(process.env.COMFYUI_URL).replace(/\/+$/, ''),
     comfyuiVideoWorkflow,
+    modalVideoUrl: cleanEnvKey(process.env.MODAL_VIDEO_URL).replace(/\/+$/, ''),
     hfToken: cleanEnvKey(process.env.HF_TOKEN),
     falKey: cleanEnvKey(process.env.FAL_KEY),
     falT2vModel: cleanEnvKey(process.env.FAL_T2V_MODEL) || 'fal-ai/wan-t2v',
@@ -260,8 +265,8 @@ function checkBinary(cmd: string, args: string[] = ['-version']): { available: b
 export type VideoProviderStatus = 'active' | 'unreachable' | 'unconfigured' | 'account-gated';
 
 export interface VideoDiffusionProviderEntry {
-  priority: 1 | 2 | 3 | 4 | 5;
-  provider: 'comfyui' | 'fal' | 'replicate' | 'hf-spaces-free' | 'nvidia-hosted';
+  priority: 1 | 2 | 3 | 4 | 5 | 6;
+  provider: 'comfyui' | 'modal' | 'fal' | 'replicate' | 'hf-spaces-free' | 'nvidia-hosted';
   engineBadge: string;
   label: string;
   status: VideoProviderStatus;
@@ -393,6 +398,7 @@ export function resolveReplicateEngineBadge(modelId: string): string {
 
 function buildVideoDiffusionHealth(env: EnvConfig, comfyReachable: boolean): VideoDiffusionHealth {
   const comfyConfigured = Boolean(env.comfyuiUrl);
+  const modalConfigured = /^https?:\/\//i.test(env.modalVideoUrl);
   const falConfigured = env.falKey.length > 6;
   const replicateConfigured = env.replicateApiToken.length > 6;
   const hfTokenConfigured = env.hfToken.length > 6;
@@ -427,6 +433,21 @@ function buildVideoDiffusionHealth(env: EnvConfig, comfyReachable: boolean): Vid
     },
     {
       priority: 2,
+      provider: 'modal',
+      engineBadge: 'modal-ltx-video',
+      label: 'Modal Serverless GPU (LTX-Video L4)',
+      status: modalConfigured ? 'active' : 'unconfigured',
+      configured: modalConfigured,
+      active: modalConfigured,
+      envVar: 'MODAL_VIDEO_URL',
+      endpoint: env.modalVideoUrl || undefined,
+      models: ['Lightricks/LTX-Video'],
+      note: modalConfigured
+        ? `Active serverless L4 T2V + I2V at ${env.modalVideoUrl} (60s idle scaledown, zero ZeroGPU cap).`
+        : 'Deploy modal/cinegen_video_api.py and paste your *.modal.run URL in Backends & Keys.',
+    },
+    {
+      priority: 3,
       provider: 'fal',
       engineBadge: falBadge,
       label: 'Fal.ai Video Diffusion (Wan 2.1 / Kling v1.6)',
@@ -442,7 +463,7 @@ function buildVideoDiffusionHealth(env: EnvConfig, comfyReachable: boolean): Vid
         : 'Add FAL_KEY in Backends & Keys to enable Fal.ai Wan 2.1 / Kling v1.6 real video diffusion.',
     },
     {
-      priority: 3,
+      priority: 4,
       provider: 'replicate',
       engineBadge: repBadge,
       label: 'Replicate Video Diffusion (Wan 2.1 / Minimax Video-01)',
@@ -458,7 +479,7 @@ function buildVideoDiffusionHealth(env: EnvConfig, comfyReachable: boolean): Vid
         : 'Add REPLICATE_API_TOKEN in Backends & Keys to enable Replicate Wan 2.1 / Minimax Video-01.',
     },
     {
-      priority: 4,
+      priority: 5,
       provider: 'hf-spaces-free',
       engineBadge: 'ltx-2-3',
       label: 'Hugging Face ZeroGPU Free (LTX-2-3 / LTX-Distilled / Fast Wan)',
@@ -480,7 +501,7 @@ function buildVideoDiffusionHealth(env: EnvConfig, comfyReachable: boolean): Vid
         : 'Active zero-key by default via Lightricks/LTX-2-3 & distilled ZeroGPU Spaces (add free HF_TOKEN in Backends & Keys for higher quota).',
     },
     {
-      priority: 5,
+      priority: 6,
       provider: 'nvidia-hosted',
       engineBadge: 'nvidia-hosted-video',
       label: 'NVIDIA Hosted Video NIM',
@@ -497,14 +518,14 @@ function buildVideoDiffusionHealth(env: EnvConfig, comfyReachable: boolean): Vid
         ? `Hosted video NIM verified (${env.nvidiaVideoModel})`
         : lastNvidiaVideoProbe.status === 'unavailable'
         ? `Hosted video endpoint unavailable (${lastNvidiaVideoProbe.detail || 'HTTP 404'}). NVIDIA_API_KEY still powers Director, Super VL, Agent Chat, and FLUX keyframes.`
-        : `Account-gated NIM endpoint (${env.nvidiaVideoModel}); attempted as Priority 5 if enabled on account. NVIDIA_API_KEY always powers Director, Super VL, Agent, and FLUX images.`,
+        : `Account-gated NIM endpoint (${env.nvidiaVideoModel}); attempted as Priority 6 if enabled on account. NVIDIA_API_KEY always powers Director, Super VL, Agent, and FLUX images.`,
     },
   ];
 
   const activeProviders = providers.filter((p) => p.active);
   const unconfiguredProviders = providers.filter((p) => !p.active);
   const hasRealVideoBackend = providers.some(
-    (p) => p.priority <= 4 && p.active
+    (p) => p.priority <= 5 && p.active
   ) || activeProviders.length > 0;
   const primaryEngine = hasRealVideoBackend
     ? activeProviders[0].engineBadge
@@ -514,7 +535,7 @@ function buildVideoDiffusionHealth(env: EnvConfig, comfyReachable: boolean): Vid
 
   const warning = hasRealVideoBackend
     ? null
-    : 'Real video motion requires an active video diffusion backend (connect COMFYUI_URL, FAL_KEY, REPLICATE_API_TOKEN, or ZeroGPU HF Spaces in Backends & Keys).';
+    : 'Real video motion requires an active video diffusion backend (connect COMFYUI_URL, MODAL_VIDEO_URL, FAL_KEY, REPLICATE_API_TOKEN, or ZeroGPU HF Spaces in Backends & Keys).';
 
   return {
     hasRealVideoBackend,

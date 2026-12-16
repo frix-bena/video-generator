@@ -78,6 +78,7 @@ export interface GeneratedImageResult {
 
 export type VideoEngineBadge =
   | 'comfyui-local'
+  | 'modal-ltx-video'
   | 'wan-2.1-t2v'
   | 'wan-2.1-i2v'
   | 'kling-v1.6'
@@ -97,7 +98,7 @@ export class VideoDiffusionUnavailableError extends Error {
 
   constructor(attempts: string[], keyframeUrl?: string) {
     super(
-      'Real video motion requires an active video diffusion backend (connect COMFYUI_URL, HF_TOKEN, FAL_KEY, or REPLICATE_API_TOKEN in "Backends & Keys", or enable Storyboard Preview Mode).'
+      'Real video motion requires an active video diffusion backend (connect COMFYUI_URL, MODAL_VIDEO_URL, HF_TOKEN, FAL_KEY, or REPLICATE_API_TOKEN in "Backends & Keys", or enable Storyboard Preview Mode).'
     );
     this.name = 'VideoDiffusionUnavailableError';
     this.attempts = attempts;
@@ -1571,6 +1572,168 @@ async function tryComfyUIVideo(options: {
   }
 }
 
+function resolveModalVideoDims(aspectRatio: string): { width: number; height: number } {
+  switch (aspectRatio) {
+    case '9:16':
+    case '2:3':
+    case '3:4':
+      return { width: 480, height: 704 };
+    case '1:1':
+      return { width: 576, height: 576 };
+    case '4:3':
+    case '3:2':
+      return { width: 640, height: 480 };
+    case '21:9':
+      return { width: 768, height: 352 };
+    default:
+      return { width: 704, height: 480 };
+  }
+}
+
+function snapModalLtxFrames(durationSec: number): number {
+  const clampedSec = Math.max(1, Math.min(8, durationSec || 5));
+  const targetFrames = Math.round(clampedSec * 24) + 1;
+  const clampedFrames = Math.max(25, Math.min(193, targetFrames));
+  return Math.floor((clampedFrames - 1) / 8) * 8 + 1;
+}
+
+/**
+ * Priority 2: Modal Serverless L4 GPU (Lightricks/LTX-Video T2V + I2V)
+ * Streams MP4 directly back from Modal and muxes audio locally via ffmpeg/msedge-tts.
+ */
+async function tryModalVideo(options: {
+  prompt: string;
+  keyframePath?: string;
+  keyframeUrl?: string;
+  keyframeModel?: string;
+  durationSec: number;
+  aspectRatio: string;
+  resolution: string;
+  speedMode?: SpeedMode;
+  seed?: number;
+  restyle?: VideoRestyleKey;
+  wantAudio?: boolean;
+  audioCue?: string;
+  audioPath?: string;
+  narrationText?: string;
+  outputPath?: string;
+  outputPrefix: string;
+  attempts: string[];
+}): Promise<GeneratedVideoClipResult | null> {
+  const env = getEnv();
+  if (!env.modalVideoUrl || !/^https?:\/\//i.test(env.modalVideoUrl)) {
+    options.attempts.push('modal-ltx-video: unconfigured (MODAL_VIDEO_URL not set)');
+    return null;
+  }
+
+  try {
+    const cleanPrompt = sanitizePrompt(options.prompt, 700);
+    const { width, height } = resolveModalVideoDims(options.aspectRatio);
+    const numFrames = snapModalLtxFrames(options.durationSec);
+    const speedMode: SpeedMode = options.speedMode === 'quality' ? 'quality' : 'turbo';
+    const numInferenceSteps = speedMode === 'quality' ? 20 : 8;
+
+    let imageBase64: string | undefined;
+    if (options.keyframePath) {
+      const dataUri = await fileToBase64DataUri(options.keyframePath, 1024);
+      const commaIdx = dataUri.indexOf(',');
+      imageBase64 = commaIdx >= 0 ? dataUri.slice(commaIdx + 1) : dataUri;
+    }
+
+    const payload: Record<string, unknown> = {
+      prompt: cleanPrompt,
+      width,
+      height,
+      num_frames: numFrames,
+      num_inference_steps: numInferenceSteps,
+      ...(options.seed !== undefined ? { seed: Math.abs(Math.floor(options.seed)) } : {}),
+      ...(imageBase64 ? { image_base64: imageBase64 } : {}),
+    };
+
+    const resp = await fetch(env.modalVideoUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'video/mp4',
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(300_000),
+    });
+
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      throw new Error(`Modal HTTP ${resp.status}: ${extractErrorDetail(errText) || resp.statusText}`);
+    }
+
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.length < 1024) {
+      throw new Error(`Modal returned an unexpectedly small payload (${buf.length} bytes)`);
+    }
+
+    const rawOut = makeOutputPath(`${options.outputPrefix}_modal_raw`, 'mp4');
+    await fsp.writeFile(rawOut.filePath, buf);
+
+    const modelId = resp.headers.get('x-cinegen-model') || 'Lightricks/LTX-Video';
+    const modeLabel = imageBase64 ? 'i2v' : 't2v';
+    const wantAudio = options.wantAudio ?? Boolean(options.audioCue || options.audioPath || options.narrationText);
+
+    const normalized = await normalizeVideoClipFast({
+      inputPath: rawOut.filePath,
+      outputPath: options.outputPath,
+      outputPrefix: options.outputPrefix,
+      aspectRatio: options.aspectRatio,
+      resolution: options.resolution,
+      speedMode,
+      restyle: options.restyle,
+      wantAudio,
+      audioCue: options.audioCue,
+      audioPath: options.audioPath,
+      narrationText: options.narrationText,
+    });
+    await fsp.unlink(rawOut.filePath).catch(() => {});
+
+    let thumbPath = options.keyframePath || '';
+    let thumbUrl = options.keyframeUrl || '';
+    if (!thumbPath || !thumbUrl) {
+      try {
+        const frames = await extractVideoFrames(normalized.filePath, 1);
+        if (frames[0]) {
+          thumbPath = frames[0];
+          thumbUrl = filePathToOutputUrl(frames[0]);
+        }
+      } catch {
+        // Optional thumbnail extraction
+      }
+    }
+
+    options.attempts.push(
+      `modal-ltx-video (${modeLabel}, ${width}x${height}, ${numFrames}f): succeeded (${normalized.duration.toFixed(2)}s)`
+    );
+
+    return {
+      filePath: normalized.filePath,
+      url: normalized.url,
+      thumbnailUrl: thumbUrl,
+      thumbnailPath: thumbPath,
+      width: normalized.width,
+      height: normalized.height,
+      duration: normalized.duration,
+      hasAudio: normalized.hasAudio,
+      preservedNativeAudio: false,
+      maxChunkDurationSec: 5,
+      renderBackend: 'modal-ltx-video',
+      keyframeModel: options.keyframeModel || (imageBase64 ? env.nvidiaImageModel : 'modal-ltx-native'),
+      videoModelAttempted: modelId,
+      providerAttempts: options.attempts,
+    };
+  } catch (err: unknown) {
+    options.attempts.push(
+      `modal-ltx-video: failed (${err instanceof Error ? err.message : String(err)})`
+    );
+    return null;
+  }
+}
+
 async function callFalVideoEndpoint(params: {
   modelId: string;
   payload: Record<string, unknown>;
@@ -2008,10 +2171,11 @@ async function tryReplicateVideo(options: {
 /**
  * 5. Real Multi-Provider Video Diffusion Pipeline:
  *    Priority 1: ComfyUI (COMFYUI_URL — local or Colab T4)
- *    Priority 2: Fal.ai (FAL_KEY)
- *    Priority 3: Replicate (REPLICATE_API_TOKEN)
- *    Priority 4: Hugging Face ZeroGPU Free Spaces (LTX-Video Distilled / Wan 2.1 — ACTIVE BY DEFAULT)
- *    Priority 5: NVIDIA Hosted Video NIM (NVIDIA_VIDEO_MODEL)
+ *    Priority 2: Modal Serverless L4 GPU (MODAL_VIDEO_URL — Lightricks/LTX-Video T2V + I2V)
+ *    Priority 3: Fal.ai (FAL_KEY)
+ *    Priority 4: Replicate (REPLICATE_API_TOKEN)
+ *    Priority 5: Hugging Face ZeroGPU Free Spaces (LTX-Video Distilled / Wan 2.1 — ACTIVE BY DEFAULT)
+ *    Priority 6: NVIDIA Hosted Video NIM (NVIDIA_VIDEO_MODEL)
  *    Optional Fallback: Storyboard / Ken Burns Preview Mode (ONLY if allowStaticFallback === true)
  */
 export async function generateVideoSegmentFromKeyframe(options: {
@@ -2066,7 +2230,29 @@ export async function generateVideoSegmentFromKeyframe(options: {
   });
   if (comfyResult) return comfyResult;
 
-  // Priority 2: Fal.ai (wan-t2v / kling-v1.6 / wan-i2v)
+  // Priority 2: Modal Serverless L4 GPU (Lightricks/LTX-Video T2V + I2V, local ffmpeg/msedge-tts audio)
+  const modalResult = await tryModalVideo({
+    prompt: options.prompt,
+    keyframePath: kfPath,
+    keyframeUrl: kfUrl,
+    keyframeModel: kfModel,
+    durationSec: options.durationSec,
+    aspectRatio: options.aspectRatio,
+    resolution: options.resolution,
+    speedMode: options.speedMode,
+    seed: options.seed,
+    restyle: options.restyle,
+    wantAudio: options.wantAudio,
+    audioCue: options.audioCue,
+    audioPath: options.audioPath,
+    narrationText: options.narrationText,
+    outputPath: options.outputPath,
+    outputPrefix,
+    attempts,
+  });
+  if (modalResult) return modalResult;
+
+  // Priority 3: Fal.ai (wan-t2v / kling-v1.6 / wan-i2v)
   const falResult = await tryFalVideo({
     prompt: options.prompt,
     keyframePath: kfPath,

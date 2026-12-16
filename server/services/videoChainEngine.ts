@@ -171,7 +171,11 @@ function isQuotaError(err: unknown): boolean {
 }
 
 function estimateClipBeatCount(requestedDuration: number, speedMode: SpeedMode = 'turbo'): number {
-  const maxSeg = getSpaceMaxDurationSec(undefined, speedMode);
+  const env = getEnv();
+  const maxSeg =
+    !env.comfyuiUrl && /^https?:\/\//i.test(env.modalVideoUrl)
+      ? 5
+      : getSpaceMaxDurationSec(undefined, speedMode);
   if (requestedDuration <= maxSeg) return 1;
   return Math.max(2, Math.min(24, Math.ceil(requestedDuration / Math.max(4, maxSeg))));
 }
@@ -251,10 +255,14 @@ export async function runVideoChain(
   }
 
   let accumulatedDuration = completedClips.reduce((sum, c) => sum + c.duration, 0);
+  const env = getEnv();
+  const modalPrimary = !env.comfyuiUrl && /^https?:\/\//i.test(env.modalVideoUrl);
   let preferredSpaceId = existingCheckpoint?.preferredSpaceId;
-  let renderBackend: VideoEngineBadge = existingCheckpoint?.renderBackend || 'ltx-2-3';
+  let renderBackend: VideoEngineBadge =
+    existingCheckpoint?.renderBackend || (modalPrimary ? 'modal-ltx-video' : 'ltx-2-3');
   let spaceMaxSeconds =
-    existingCheckpoint?.spaceMaxSeconds || getSpaceMaxDurationSec(preferredSpaceId, speedMode);
+    existingCheckpoint?.spaceMaxSeconds ||
+    (modalPrimary ? 5 : getSpaceMaxDurationSec(preferredSpaceId, speedMode));
   const providerAttempts: string[] = [];
 
   const checkpoint: VideoChainCheckpoint = {

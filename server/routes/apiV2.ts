@@ -249,6 +249,7 @@ export function createApiV2Router(): express.Router {
   post('/settings/backends', async (req: Request, res: Response) => {
     const body = (req.body || {}) as {
       comfyuiUrl?: unknown;
+      modalVideoUrl?: unknown;
       hfToken?: unknown;
       falKey?: unknown;
       replicateToken?: unknown;
@@ -256,6 +257,7 @@ export function createApiV2Router(): express.Router {
 
     const { updatedKeys } = saveRuntimeBackendsConfig({
       comfyuiUrl: body.comfyuiUrl,
+      modalVideoUrl: body.modalVideoUrl,
       hfToken: body.hfToken,
       falKey: body.falKey,
       replicateToken: body.replicateToken,
